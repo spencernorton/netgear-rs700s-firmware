@@ -1,0 +1,11 @@
+name: Feature request
+description: Propose an improvement to the RS700S firmware overlay or tooling
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Problem and proposal
+      description: Explain the use case and confirm it remains strictly additive without modifying NETGEAR's signed boot chain.
+    validations:
+      required: true

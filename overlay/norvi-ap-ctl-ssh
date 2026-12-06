@@ -1,0 +1,83 @@
+#!/bin/sh
+# /usr/sbin/norvi-ap-ctl-ssh — Least-privilege SSH forced-command dispatcher for norvi-ap-ctl.
+# Roles (passed via authorized_keys command=...):
+#   --role=ops   Monitoring + runtime-only client control (for ECSP shim; NO --persist/config/psk/reboot)
+#   --role=admin Full forced-command allowlist (default for backwards compatibility)
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+set -f
+
+# Scrub any caller-supplied path overrides (Dropbear disables AcceptEnv by default; defense-in-depth)
+unset NORVI_DATA_DIR NORVI_RL_DIR NORVI_CTL_DIR NORVI_FLOCK_BIN NORVI_VLAN_AP_BIN       NORVI_SYS_NET_DIR NORVI_PROC_SYS_DIR NORVI_VLAN_CONF NORVI_VLAN_RUNDIR       NORVI_KEYS_DIR NORVI_AP_CTL_BIN NORVI_SSH_ROLE
+
+role="admin"
+case "${1:-}" in
+    --role=ops) role="ops" ;;
+    --role=admin|"") role="admin" ;;
+    *)
+        printf '{"ok":false,"error":"invalid dispatcher role"}\n'
+        exit 126
+        ;;
+esac
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+# Reject empty command or any newline / CR / shell metacharacters
+case "$cmd" in
+    "")
+        printf '{"ok":false,"error":"empty command"}\n'
+        exit 126
+        ;;
+    *"
+"*|*";"*|*"|"*|*"&"*|*"$"*|*"\`"*|*"<"*|*">"*|*"("*|*")"*|*"\""*|*"'"*|*"\\"*|*"*"*|*"?"*|*"["*|*"]"*|*"~"*)
+        printf '{"ok":false,"error":"disallowed characters in command"}\n'
+        exit 126
+        ;;
+esac
+
+# Strip optional leading /usr/sbin/norvi-ap-ctl or norvi-ap-ctl
+case "$cmd" in
+    "/usr/sbin/norvi-ap-ctl "*) cmd="${cmd#/usr/sbin/norvi-ap-ctl }" ;;
+    "norvi-ap-ctl "*) cmd="${cmd#norvi-ap-ctl }" ;;
+esac
+
+# Verify remaining charset is strictly safe tokens
+case "$cmd" in
+    *[!A-Za-z0-9_.:/@\ -]*)
+        printf '{"ok":false,"error":"disallowed character in arguments"}\n'
+        exit 126
+        ;;
+esac
+
+# shellcheck disable=SC2086
+set -- $cmd
+sub="$1"
+NORVI_SSH_ROLE="$role"
+export NORVI_SSH_ROLE
+
+if [ "$role" = "ops" ]; then
+    for _arg in "$@"; do
+        if [ "$_arg" = "--persist" ]; then
+            printf '{"ok":false,"error":"--persist not allowed for ops role"}\n'
+            exit 126
+        fi
+    done
+    case "$sub" in
+        telemetry|health|version|config-show|led|kick|block|unblock|blocklist|steer|ratelimit-vap|ratelimit-vap-clear|ratelimit-client|ratelimit-client-clear|ratelimit-list)
+            exec /usr/sbin/norvi-ap-ctl "$@"
+            ;;
+        *)
+            printf '{"ok":false,"error":"subcommand not allowed for ops role"}\n'
+            exit 126
+            ;;
+    esac
+fi
+
+case "$sub" in
+    telemetry|health|version|led|kick|block|unblock|blocklist|steer|ratelimit-vap|ratelimit-vap-clear|ratelimit-client|ratelimit-client-clear|ratelimit-list|psk-set|psk-del|config-show|config-validate|config-apply|lldp-config-apply|reboot)
+        exec /usr/sbin/norvi-ap-ctl "$@"
+        ;;
+    *)
+        printf '{"ok":false,"error":"subcommand not allowed"}\n'
+        exit 126
+        ;;
+esac

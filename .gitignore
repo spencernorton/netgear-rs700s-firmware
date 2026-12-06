@@ -1,0 +1,16 @@
+# Never commit firmware blobs, SquashFS images, or secrets/keys
+*.chk
+*.squashfs
+*.bin
+*.key
+*authorized_keys*
+*known_hosts*
+build/
+bin/
+__pycache__/
+*.pyc
+.DS_Store
+
+*.so
+__pycache__/
+build/

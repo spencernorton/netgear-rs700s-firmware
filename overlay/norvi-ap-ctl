@@ -1,0 +1,1725 @@
+#!/bin/sh
+# /usr/sbin/norvi-ap-ctl — Production JSON Telemetry & Omada AP-Control CLI
+# for NETGEAR Nighthawk RS700S (BCM6813 / AP mode, Norvi v1.0-omada).
+# Every subcommand emits strict JSON and never prints VAP PSK key-file contents (config-show returns raw lines from vlan-ap.conf).
+#
+# Subcommands:
+#   telemetry                                                schema_version=1 JSON (<500ms)
+#   led <on|off|locate|restore|status> [--persist]           Hardware front-panel LED control
+#   kick <mac>                                               Immediate 802.11 deauth across all VAPs
+#   block <mac> [--persist] | unblock <mac> | blocklist | block-sync
+#   steer <mac> <target_bssid> [op_class] [channel]          802.11v BSS Transition Management
+#   ratelimit-vap <ifname> <down_kbps> <up_kbps> [--persist] | ratelimit-vap-clear <ifname>
+#   ratelimit-client <mac> <down_kbps> <up_kbps> [--persist] | ratelimit-client-clear <mac>
+#   ratelimit-list | ratelimit-sync
+#   psk-set <safe_name>                                      Reads secret from stdin -> /data/norvi/keys/<name> (0600)
+#   psk-del <safe_name>                                      Deletes /data/norvi/keys/<name>
+#   config-validate                                          Validates vlan-ap.conf from stdin
+#   config-apply                                             Validates & atomically applies vlan-ap.conf from stdin
+#   lldp-config-apply                                        Atomically updates /data/norvi/lldp.conf & reloads norvi-lldpd
+#   health | version | reboot
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+DATA_DIR="${NORVI_DATA_DIR:-/data/norvi}"
+KEYS_DIR="$DATA_DIR/keys"
+AP_CONF="$DATA_DIR/ap.conf"
+VLAN_CONF="${NORVI_VLAN_CONF:-$DATA_DIR/vlan-ap.conf}"
+LLDP_CONF="$DATA_DIR/lldp.conf"
+BLOCK_PERSIST="$DATA_DIR/blocklist.txt"
+RL_PERSIST="$DATA_DIR/ratelimits.conf"
+
+HAPD_DIRS="/var/run/hostapd /var/run/hostapd_norvi"
+LED_LIST="PWR_W PWR_A WAN_W WPS USB"
+LED_SAVED="/var/run/norvi-led.saved"
+LED_MODE_FILE="/var/run/norvi-led.mode"
+LLDP_JSON="/var/run/norvi-lldp/neighbor.json"
+RL_DIR="${NORVI_RL_DIR:-/var/run/norvi-ratelimit}"
+RL_DB="$RL_DIR/rules.db"
+CTL_DIR="${NORVI_CTL_DIR:-/var/run/norvi-ctl}"
+SYS_NET_DIR="${NORVI_SYS_NET_DIR:-/sys/class/net}"
+PROC_SYS_DIR="${NORVI_PROC_SYS_DIR:-/proc/sys}"
+FLOCK_BIN="${NORVI_FLOCK_BIN:-/usr/sbin/norvi-flock}"
+VLAN_AP_BIN="${NORVI_VLAN_AP_BIN:-/usr/sbin/norvi-vlan-ap}"
+MAX_CONF_BYTES=65536
+MAX_LLDP_BYTES=8192
+MAX_PSK_FILES=32
+
+ensure_ctl_dir() {
+    [ ! -L "$CTL_DIR" ] || return 1
+    mkdir -p "$CTL_DIR" 2>/dev/null || return 1
+    [ -d "$CTL_DIR" ] && [ ! -L "$CTL_DIR" ] || return 1
+    chmod 700 "$CTL_DIR" 2>/dev/null || return 1
+    return 0
+}
+
+# Exact byte-bounded stdin reader safe against short TCP/SSH pipe reads (bs=1 never counts short blocks).
+read_bounded_stdin() {
+    _dest="$1"
+    _max_b="$2"
+    _lim=$((_max_b + 1))
+    dd bs=1 count="$_lim" of="$_dest" 2>/dev/null || return 1
+    _sz=$(wc -c < "$_dest" 2>/dev/null | tr -d ' ')
+    if [ "${_sz:-0}" -gt "$_max_b" ]; then
+        rm -f "$_dest"
+        return 2
+    fi
+    return 0
+}
+
+ensure_rl_dir() {
+    [ ! -L "$RL_DIR" ] || return 1
+    mkdir -p "$RL_DIR" 2>/dev/null || return 1
+    [ -d "$RL_DIR" ] && [ ! -L "$RL_DIR" ] || return 1
+    chmod 700 "$RL_DIR" 2>/dev/null || return 1
+    return 0
+}
+
+# Defense-in-depth ops role check: --persist is forbidden under NORVI_SSH_ROLE=ops
+ops_forbid_persist() {
+    if [ "${NORVI_SSH_ROLE:-}" = "ops" ] && [ "$1" = "--persist" ]; then
+        printf '{"ok":false,"error":"--persist not allowed for ops role"}\n'
+        exit 126
+    fi
+}
+
+# Kernel flock(2) serialization via /usr/sbin/norvi-flock (replaces racy mkdir/PID lock)
+run_ctl_locked() {
+    ensure_ctl_dir || { printf '{"ok":false,"error":"cannot prepare control dir"}\n'; return 1; }
+    if [ ! -x "$FLOCK_BIN" ]; then
+        printf '{"ok":false,"error":"kernel flock helper missing"}\n'
+        return 1
+    fi
+    "$FLOCK_BIN" -w 30 "$CTL_DIR/config.lock" -- /bin/sh "$0" "$@"
+    _rc=$?
+    if [ "$_rc" -eq 75 ]; then
+        printf '{"ok":false,"error":"concurrent config operation in progress"}\n'
+        return 1
+    fi
+    return "$_rc"
+}
+
+run_rl_locked() {
+    ensure_rl_dir || { printf '{"ok":false,"error":"cannot prepare ratelimit dir"}\n'; return 1; }
+    if [ ! -x "$FLOCK_BIN" ]; then
+        printf '{"ok":false,"error":"kernel flock helper missing"}\n'
+        return 1
+    fi
+    "$FLOCK_BIN" -w 15 "$RL_DIR/rl.lock" -- /bin/sh "$0" "$@"
+    _rc=$?
+    if [ "$_rc" -eq 75 ]; then
+        printf '{"ok":false,"error":"concurrent ratelimit/blocklist operation in progress"}\n'
+        return 1
+    fi
+    return "$_rc"
+}
+
+json_esc() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+}
+
+num_or_null() {
+    case "$1" in
+        ""|*[!0-9.-]*) printf 'null' ;;
+        -|.) printf 'null' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+cmd_authkeys_sync() {
+    ensure_ctl_dir || { printf '{"ok":false,"error":"cannot create control dir"}\n'; exit 1; }
+    ak_dest="$CTL_DIR/authorized_keys"
+    umask 077
+    ak_new=$(mktemp "$CTL_DIR/ak.XXXXXX") || { printf '{"ok":false,"error":"mktemp failed"}\n'; exit 1; }
+    {
+        cat /etc/norvi/authorized_keys 2>/dev/null || true
+        if [ -s "$DATA_DIR/authorized_keys" ]; then
+            printf '\n'
+            cat "$DATA_DIR/authorized_keys" 2>/dev/null || true
+        fi
+    } > "$ak_new"
+    chmod 600 "$ak_new" 2>/dev/null || true
+    mv -f "$ak_new" "$ak_dest"
+    n_keys=$(grep -c 'ssh-' "$ak_dest" 2>/dev/null || echo 0)
+    printf '{"ok":true,"action":"authkeys-sync","keys":%s}\n' "$(num_or_null "$n_keys")"
+}
+
+cmd_config_show() {
+    conf="$DATA_DIR/vlan-ap.conf"
+    if [ ! -f "$conf" ]; then
+        printf '{"ok":true,"exists":false,"lines":[]}\n'
+        return 0
+    fi
+    printf '{"ok":true,"exists":true,"lines":['
+    first=1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '"%s"' "$(json_esc "$line")"
+    done < "$conf"
+    printf ']}\n'
+}
+
+is_valid_mac() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+norm_mac() {
+    printf '%s' "$1" | tr 'A-F-' 'a-f:'
+}
+
+is_nonneg_int() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+read_one() {
+    _val=""
+    [ -r "$1" ] && read -r _val < "$1" 2>/dev/null || true
+    printf '%s' "$_val"
+}
+
+get_master_bridge() {
+    _if="$1"
+    for _bd in /sys/class/net/br*; do
+        [ -e "$_bd/brif/$_if" ] && { basename "$_bd"; return 0; }
+    done
+    return 1
+}
+
+bridge_to_vid() {
+    case "$1" in
+        br0|"") echo 1 ;;
+        br[0-9]*) echo "${1#br}" ;;
+        *) echo 1 ;;
+    esac
+}
+
+get_mgmt_ip() {
+    ip -4 -o addr show dev br0 2>/dev/null | awk '$4 !~ /\/32$/ {split($4,a,"/"); print a[1]; exit}'
+}
+
+get_active_ubi_slot() {
+    _root=$(awk '{for(i=1;i<=NF;i++) if($i ~ /^root=/) {sub(/^root=/,"",$i); print $i; exit}}' /proc/cmdline 2>/dev/null)
+    _idx="${_root#/dev/ubiblock0_}"
+    _name=""
+    if [ -r "/sys/class/ubi/ubi0_${_idx}/name" ]; then
+        read -r _name < "/sys/class/ubi/ubi0_${_idx}/name" 2>/dev/null || true
+    fi
+    printf '%s|%s' "${_name:-unknown}" "${_root:-unknown}"
+}
+
+get_sys_name() {
+    _sn=""
+    if [ -r "$AP_CONF" ]; then
+        _sn=$(awk -F= '/^SYS_NAME=/ {print $2; exit}' "$AP_CONF" 2>/dev/null | tr -d '\r\n')
+    fi
+    [ -n "$_sn" ] || _sn="RS700S"
+    printf '%s' "$_sn"
+}
+
+set_ap_conf_kv() {
+    _k="$1"; _v="$2"
+    mkdir -p "$DATA_DIR" 2>/dev/null || return 1
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+    _tmp="${AP_CONF}.tmp.$$"
+    umask 077
+    if [ -f "$AP_CONF" ]; then
+        grep -v "^${_k}=" "$AP_CONF" > "$_tmp" 2>/dev/null || true
+    else
+        : > "$_tmp"
+    fi
+    printf '%s=%s\n' "$_k" "$_v" >> "$_tmp" || { rm -f "$_tmp"; return 1; }
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$AP_CONF" || { rm -f "$_tmp"; return 1; }
+    return 0
+}
+
+# ==============================================================================
+# 1. FAST VERSIONED TELEMETRY (schema_version: 1, target <500ms)
+# ==============================================================================
+cmd_telemetry() {
+    now_s=$(date +%s 2>/dev/null || echo 0)
+    up_raw=$(read_one /proc/uptime)
+    up_s="${up_raw%%.*}"
+    [ -n "$up_s" ] || up_s=0
+    load_raw=$(read_one /proc/loadavg)
+    set -- $load_raw
+    load1="${1:-0}"; load5="${2:-0}"; load15="${3:-0}"
+
+    mem_vals=$(awk '
+        /^MemTotal:/ {t=$2}
+        /^MemAvailable:/ {a=$2}
+        END {
+            u = (t > 0) ? int(((t - a) * 100 + t/2) / t) : 0;
+            printf "%d %d %d", t+0, a+0, u;
+        }' /proc/meminfo 2>/dev/null)
+    set -- $mem_vals
+    mem_tot="${1:-0}"; mem_avail="${2:-0}"; mem_used_pct="${3:-0}"
+
+    cpu_vals=$(awk 'NR==1 {tot=0; for(i=2;i<=NF;i++) tot+=$i; printf "%s %s", tot, $5+$6; exit}' /proc/stat 2>/dev/null)
+    set -- $cpu_vals
+    cpu_tot="${1:-0}"; cpu_idle="${2:-0}"
+
+    cpu_mc=$(read_one /sys/class/thermal/thermal_zone0/temp)
+    [ -n "$cpu_mc" ] || cpu_mc=0
+    cpu_c=$(awk -v m="$cpu_mc" 'BEGIN {printf "%.1f", m/1000.0}')
+
+    eth0_mac=$(read_one /sys/class/net/eth0/address | tr 'A-F' 'a-f')
+    mgmt_ip=$(get_mgmt_ip)
+    fw_ver=$(read_one /etc/norvi/release)
+    [ -n "$fw_ver" ] || fw_ver="1.0.11.8"
+    stock_ver=$(read_one /etc/image_version)
+    sys_name=$(get_sys_name)
+    ubi_pair=$(get_active_ubi_slot)
+    ubi_slot="${ubi_pair%%|*}"
+    ubi_dev="${ubi_pair#*|}"
+
+    printf '{"schema_version":1,"ts":%s,"system":{"model":"RS700S","firmware":"%s","stock_image_version":"%s","sys_name":"%s","physical_mac":"%s","mgmt_ip":"%s","uptime_s":%s,"load1":%s,"load5":%s,"load15":%s,"cpu_jiffies":{"total":%s,"idle":%s},"mem_total_kb":%s,"mem_avail_kb":%s,"mem_used_pct":%s,"cpu_temp_mc":%s,"cpu_temp_c":%s,"active_ubi_slot":"%s","active_ubi_dev":"%s"},' \
+        "$now_s" "$(json_esc "$fw_ver")" "$(json_esc "$stock_ver")" "$(json_esc "$sys_name")" \
+        "$(json_esc "$eth0_mac")" "$(json_esc "$mgmt_ip")" \
+        "$(num_or_null "$up_s")" "$load1" "$load5" "$load15" \
+        "$(num_or_null "$cpu_tot")" "$(num_or_null "$cpu_idle")" \
+        "$(num_or_null "$mem_tot")" "$(num_or_null "$mem_avail")" "$(num_or_null "$mem_used_pct")" \
+        "$(num_or_null "$cpu_mc")" "$cpu_c" "$(json_esc "$ubi_slot")" "$(json_esc "$ubi_dev")"
+
+    # 1. Ethernet ports (zero subshell cat forks using read_one)
+    printf '"ports":['
+    first=1
+    for p in eth0 eth1.0 eth2.0 eth3.0 eth4.0 eth5.0; do
+        [ -d "/sys/class/net/$p" ] || continue
+        base="${p%%.*}"
+        case "$p" in
+            eth0) role="uplink"; lport=0 ;;
+            eth1.0) role="lan1"; lport=1 ;;
+            eth2.0) role="lan2"; lport=2 ;;
+            eth3.0) role="lan3"; lport=3 ;;
+            eth4.0) role="lan4"; lport=4 ;;
+            eth5.0) role="lan5_10g"; lport=5 ;;
+        esac
+        st=$(read_one "/sys/class/net/$p/operstate")
+        [ -n "$st" ] || st="unknown"
+        link_up="false"; [ "$st" = "up" ] && link_up="true"
+        spd=$(read_one "/sys/class/net/$base/speed")
+        case "$spd" in ""|-*) spd="" ;; esac
+        dup=$(read_one "/sys/class/net/$base/duplex")
+        [ -n "$dup" ] || dup="unknown"
+        rxb=$(read_one "/sys/class/net/$p/statistics/rx_bytes")
+        txb=$(read_one "/sys/class/net/$p/statistics/tx_bytes")
+        rxp=$(read_one "/sys/class/net/$p/statistics/rx_packets")
+        txp=$(read_one "/sys/class/net/$p/statistics/tx_packets")
+        br=$(get_master_bridge "$p" || true)
+        vid=$(bridge_to_vid "$br")
+        eff_noise="$c_knoise"
+        case "$eff_noise" in
+            ""|0)
+                if [ -n "$rnoise" ] && [ "$rnoise" != "0" ]; then
+                    eff_noise="$rnoise"
+                else
+                    eff_noise=$(wl -i "$r" noise 2>/dev/null | awk '/^-[0-9]+$/ {print $1; exit}')
+                fi
+                ;;
+        esac
+        [ -n "$eff_noise" ] || eff_noise="$c_knoise"
+
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '{"ifname":"%s","role":"%s","lan_port":%s,"state":"%s","link_up":%s,"speed_mbps":%s,"duplex":"%s","bridge":"%s","vlan_id":%s,"rx_bytes":%s,"tx_bytes":%s,"rx_packets":%s,"tx_packets":%s}' \
+            "$p" "$role" "$lport" "$(json_esc "$st")" "$link_up" "$(num_or_null "$spd")" "$(json_esc "$dup")" \
+            "$(json_esc "$br")" "$(num_or_null "$vid")" \
+            "$(num_or_null "$rxb")" "$(num_or_null "$txb")" "$(num_or_null "$rxp")" "$(num_or_null "$txp")"
+    done
+    printf '],'
+
+    # 2. Downstream wired LAN clients (eth1.0..eth5.0 -> Omada wiredClients)
+    printf '"wired_lan_clients":['
+    first=1
+    for p in eth1.0 eth2.0 eth3.0 eth4.0 eth5.0; do
+        br=$(get_master_bridge "$p" || true)
+        [ -n "$br" ] || continue
+        pno=$(read_one "/sys/class/net/$p/brport/port_no")
+        [ -n "$pno" ] || continue
+        pno_dec=$(printf '%d' "$pno" 2>/dev/null || echo 0)
+        vid=$(bridge_to_vid "$br")
+        lan_num="${p#eth}"; lan_num="${lan_num%%.*}"
+        rows=$(brctl showmacs "$br" 2>/dev/null | awk -v pn="$pno_dec" -v vid="$vid" '
+            FNR==NR { if (NR>1 && $3 != "0x0") arp[tolower($4)] = $1; next }
+            FNR>1 && $1==pn && $3=="no" {
+                m = tolower($2);
+                ip = (vid==1 && (m in arp)) ? arp[m] : "";
+                printf "%s|%s|%s\n", m, $4, ip;
+            }' /proc/net/arp - 2>/dev/null)
+        for row in $rows; do
+            mac="${row%%|*}"; rest="${row#*|}"
+            age="${rest%%|*}"; cip="${rest#*|}"
+            [ "$first" -eq 0 ] && printf ','
+            first=0
+            if [ -n "$cip" ]; then
+                printf '{"mac":"%s","ip":"%s","ifname":"%s","lan_port":%s,"bridge":"%s","vlan_id":%s,"age_s":%s}' \
+                    "$mac" "$(json_esc "$cip")" "$p" "$lan_num" "$br" "$vid" "$(num_or_null "$age")"
+            else
+                printf '{"mac":"%s","ip":null,"ifname":"%s","lan_port":%s,"bridge":"%s","vlan_id":%s,"age_s":%s}' \
+                    "$mac" "$p" "$lan_num" "$br" "$vid" "$(num_or_null "$age")"
+            fi
+        done
+    done
+    printf '],'
+
+    # 3. Radios (wl0, wl1, wl2) with CHANIM v4 + CCA + calibrated TX power + radio temp
+    printf '"radios":['
+    first=1
+    for r in wl0 wl1 wl2; do
+        [ -d "/sys/class/net/$r" ] || continue
+        case "$r" in
+            wl0) band="2.4G"; rid=0 ;;
+            wl1) band="5G";   rid=1 ;;
+            wl2) band="6G";   rid=3 ;;
+        esac
+        st_parsed=$(wl -i "$r" status 2>/dev/null | awk '
+            /noise:/ {for(i=1;i<=NF;i++) if($i=="noise:") noise=$(i+1)}
+            /Primary channel:/ {ch=$3}
+            /Chanspec:/ {
+                for(i=1;i<=NF;i++) if($i ~ /^[0-9]+MHz$/) {w=$i; sub(/MHz$/,"",w)}
+            }
+            END {printf "%s|%s|%s", ch, w, noise}
+        ')
+        ch="${st_parsed%%|*}"; rem="${st_parsed#*|}"
+        width="${rem%%|*}"; rnoise="${rem#*|}"
+        cspec=$(wl -i "$r" chanspec 2>/dev/null | awk '{print $1; exit}')
+        temp=$(wl -i "$r" phy_tempsense 2>/dev/null | awk '{print $1; exit}')
+        txp=$(wl -i "$r" txpwr_target_max 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+(\.[0-9]+)?$/) {print $i; exit}}')
+        if [ -z "$txp" ]; then
+            txp=$(wl -i "$r" txpwr1 2>/dev/null | awk '/dbm/ {for(i=1;i<=NF;i++) if($i=="dbm,"||$i=="dbm") {print $(i-1); exit}}')
+        fi
+        # CHANIM v4 row: chspec tx inbss obss nocat nopkt doze txop goodtx badtx glitch badplcp knoise idle busy timestamps
+        ch_row=$(wl -i "$r" chanim_stats 2>/dev/null | awk 'NR==3 {printf "%s %s %s %s %s %s %s %s", $2,$3,$4,$5,$6,$13,$14,$15}')
+        set -- $ch_row
+        c_tx="$1"; c_inbss="$2"; c_obss="$3"; c_nocat="$4"; c_nopkt="$5"; c_knoise="$6"; c_idle="$7"; c_busy="$8"
+        c_rx=""
+        if is_nonneg_int "$c_inbss" && is_nonneg_int "$c_obss"; then
+            c_rx=$((c_inbss + c_obss))
+        fi
+        # CCA stats: chan dur ibss Rating obss Rating interf Rating num_seconds
+        cca_row=$(wl -i "$r" cca_get_stats 2>/dev/null | awk '
+            /^[0-9]+[ \t]+[0-9]+/ {
+                dur=$2; ib=$3; ob=$5; inf=$7; sec=$9;
+                gsub(/%/,"",ib); gsub(/%/,"",ob); gsub(/%/,"",inf);
+                printf "%s %s %s %s %s", dur, ib, ob, inf, sec; exit
+            }')
+        set -- $cca_row
+        cca_dur="$1"; cca_ibss="$2"; cca_obss="$3"; cca_interf="$4"; cca_sec="$5"
+
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '{"ifname":"%s","band":"%s","radio_id":%s,"channel":%s,"chanspec":"%s","width_mhz":%s,"txpower_dbm":%s,"temp_c":%s,"noise_dbm":%s,"chanim":{"tx_pct":%s,"inbss_pct":%s,"obss_pct":%s,"rx_pct":%s,"nocat_pct":%s,"nopkt_pct":%s,"noise_dbm":%s,"idle_pct":%s,"busy_pct":%s},"cca":{"dur_ms":%s,"ibss_pct":%s,"obss_pct":%s,"interf_pct":%s,"sample_s":%s}}' \
+            "$r" "$band" "$rid" "$(num_or_null "$ch")" "$(json_esc "$cspec")" "$(num_or_null "$width")" \
+            "$(num_or_null "$txp")" "$(num_or_null "$temp")" "$(num_or_null "$eff_noise")" \
+            "$(num_or_null "$c_tx")" "$(num_or_null "$c_inbss")" "$(num_or_null "$c_obss")" "$(num_or_null "$c_rx")" \
+            "$(num_or_null "$c_nocat")" "$(num_or_null "$c_nopkt")" "$(num_or_null "$c_knoise")" \
+            "$(num_or_null "$c_idle")" "$(num_or_null "$c_busy")" \
+            "$(num_or_null "$cca_dur")" "$(num_or_null "$cca_ibss")" "$(num_or_null "$cca_obss")" \
+            "$(num_or_null "$cca_interf")" "$(num_or_null "$cca_sec")"
+    done
+    printf '],'
+
+    # 4. All VAPs (primary + secondary) and collect sta_info stream for single-pass awk client emitter
+    vap_list=""
+    for d in /sys/class/net/wl*; do
+        [ -d "$d" ] || continue
+        vap_list="$vap_list $(basename "$d")"
+    done
+
+    tmp_sta="/tmp/norvi_sta.$$"
+    : > "$tmp_sta"
+
+    printf '"vaps":['
+    first=1
+    for v in $vap_list; do
+        bssid=$(read_one "/sys/class/net/$v/address" | tr 'A-F' 'a-f')
+        vst=$(wl -i "$v" status 2>/dev/null | awk '
+            /^SSID:/ {s=$0; sub(/^SSID: "/,"",s); sub(/"$/,"",s)}
+            /Primary channel:/ {ch=$3}
+            END {printf "%s\t%s", ch, s}
+        ')
+        ch=$(printf '%s' "$vst" | cut -f1)
+        ssid=$(printf '%s' "$vst" | cut -f2-)
+        br=$(get_master_bridge "$v" || true)
+        vid=$(bridge_to_vid "$br")
+        rxb=$(read_one "/sys/class/net/$v/statistics/rx_bytes")
+        txb=$(read_one "/sys/class/net/$v/statistics/tx_bytes")
+        rxp=$(read_one "/sys/class/net/$v/statistics/rx_packets")
+        txp=$(read_one "/sys/class/net/$v/statistics/tx_packets")
+        case "$v" in
+            wl0*) band="2.4G"; rid=0; radio="wl0" ;;
+            wl1*) band="5G";   rid=1; radio="wl1" ;;
+            wl2*) band="6G";   rid=3; radio="wl2" ;;
+            *)    band="unknown"; rid=-1; radio="$v" ;;
+        esac
+        is_prim="false"; [ "$v" = "$radio" ] && is_prim="true"
+        macs=$(wl -i "$v" assoclist 2>/dev/null | awk '{print $2}')
+        nsta=0
+        if [ -n "$macs" ]; then
+            printf '===VAP|%s|%s|%s|%s|%s|%s\n' "$v" "$band" "$rid" "$vid" "$bssid" "$ssid" >> "$tmp_sta"
+            for m in $macs; do
+                nsta=$((nsta + 1))
+                wl -i "$v" sta_info "$m" 2>/dev/null >> "$tmp_sta"
+            done
+        fi
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '{"ifname":"%s","radio":"%s","band":"%s","radio_id":%s,"is_primary":%s,"ssid":"%s","bssid":"%s","channel":%s,"bridge":"%s","vlan_id":%s,"clients":%s,"rx_bytes":%s,"tx_bytes":%s,"rx_packets":%s,"tx_packets":%s}' \
+            "$v" "$radio" "$band" "$rid" "$is_prim" "$(json_esc "$ssid")" "$(json_esc "$bssid")" \
+            "$(num_or_null "$ch")" "$(json_esc "$br")" "$(num_or_null "$vid")" "$nsta" \
+            "$(num_or_null "$rxb")" "$(num_or_null "$txb")" "$(num_or_null "$rxp")" "$(num_or_null "$txp")"
+    done
+    printf '],'
+
+    # 5. All wireless clients parsed in ONE single awk invocation
+    printf '"wireless_clients":['
+    awk '
+        function jesc(s) {
+            gsub(/\\/, "\\\\", s);
+            gsub(/"/, "\\\"", s);
+            gsub(/\r/, "", s);
+            return s;
+        }
+        function num(v) {
+            return (v ~ /^-?[0-9]+$/) ? v : "null";
+        }
+        function flush_sta() {
+            if (mac == "") return;
+            if (!first_sta) printf ",";
+            first_sta = 0;
+
+            # Determine wifi generation & rd_mode
+            if (has_eht) { wgen="wifi7"; rdm="11be"; }
+            else if (has_he) { wgen="wifi6"; rdm="11ax"; }
+            else if (has_vht) { wgen="wifi5"; rdm="11ac"; }
+            else if (has_n) { wgen="wifi4"; rdm="11n"; }
+            else { wgen="legacy"; rdm=(vband=="2.4G" ? "11g" : "11a"); }
+
+            snr_s = "null";
+            if (rssi ~ /^-?[0-9]+$/ && noise ~ /^-?[0-9]+$/ && (noise+0) < 0) {
+                snr_s = sprintf("%d", (rssi+0) - (noise+0));
+            }
+            ip_s = "null";
+            if (vvid == "1" && (mac in arp)) {
+                ip_s = "\"" jesc(arp[mac]) "\"";
+            }
+
+            printf "{\"mac\":\"%s\",\"vap\":\"%s\",\"band\":\"%s\",\"radio_id\":%s,\"ssid\":\"%s\",\"bssid\":\"%s\",\"vlan_id\":%s,\"ip\":%s,\"rssi_dbm\":%s,\"noise_dbm\":%s,\"snr_db\":%s,\"chanspec\":\"%s\",\"width_mhz\":%s,\"wifi_gen\":\"%s\",\"rd_mode\":\"%s\",\"auth\":\"%s\",\"caps\":[%s],\"connected_s\":%s,\"idle_s\":%s,\"tx_bytes\":%s,\"rx_bytes\":%s,\"tx_packets\":%s,\"rx_packets\":%s,\"tx_failures\":%s,\"tx_retries\":%s,\"rx_retries\":%s,\"tx_rate_kbps\":%s,\"tx_fallback_kbps\":%s,\"rx_rate_kbps\":%s,\"median_tx_kbps\":%s,\"median_rx_kbps\":%s,\"max_rate_mbps\":%s}",
+                mac, vname, vband, vrid, jesc(vssid), vbssid, num(vvid), ip_s,
+                num(rssi), num(noise), snr_s, jesc(cspec), num(width),
+                wgen, rdm, jesc(auth), caps_json,
+                num(innet), num(idle), num(txb), num(rxb), num(txp), num(rxp),
+                num(txf), num(txret), num(rxret), num(txr), num(txfb), num(rxr),
+                num(mtxr), num(mrxr), num(maxr);
+            mac = "";
+        }
+        function add_cap(c) {
+            if (caps_json != "") caps_json = caps_json ",";
+            caps_json = caps_json "\"" c "\"";
+        }
+        BEGIN { first_sta = 1; mac = ""; }
+        FNR == NR {
+            if (NR > 1 && $3 != "0x0" && $6 == "br0") arp[tolower($4)] = $1;
+            next;
+        }
+        /^===VAP\|/ {
+            flush_sta();
+            split($0, p, "|");
+            vname=p[2]; vband=p[3]; vrid=p[4]; vvid=p[5]; vbssid=p[6];
+            # Rejoin SSID in case it contained "|"
+            vssid=p[7];
+            for (i=8; i in p; i++) vssid = vssid "|" p[i];
+            next;
+        }
+        /^\[VER [0-9]+\] STA / {
+            flush_sta();
+            mac = tolower($4);
+            sub(/:$/, "", mac);
+            cspec=""; width=""; rssi=""; noise=""; auth=""; caps_json="";
+            innet=""; idle=""; txb=""; rxb=""; txp=""; rxp=""; txf="";
+            txret=""; rxret=""; txr=""; txfb=""; rxr=""; mtxr=""; mrxr=""; maxr="";
+            has_n=0; has_vht=0; has_he=0; has_eht=0;
+            next;
+        }
+        /^[ \t]+chanspec / { cspec=$2; next; }
+        /^[ \t]+idle [0-9]+ seconds/ { idle=$2; next; }
+        /^[ \t]+in network [0-9]+ seconds/ { innet=$3; next; }
+        /^[ \t]+auth:/ { auth=$2; next; }
+        /^[ \t]+flags / {
+            for (i=3; i<=NF; i++) {
+                if ($i=="N_CAP") has_n=1;
+                if ($i=="VHT_CAP") has_vht=1;
+                if ($i=="HE_CAP") has_he=1;
+                if ($i=="EHT_CAP") has_eht=1;
+                if ($i=="WME" || $i=="PS" || $i=="N_CAP" || $i=="VHT_CAP" || $i=="HE_CAP" || $i=="EHT_CAP") add_cap($i);
+            }
+            next;
+        }
+        /^[ \t]+tx total pkts:/ { txp=$4; next; }
+        /^[ \t]+tx total bytes:/ { txb=$4; next; }
+        /^[ \t]+tx failures:/ { txf=$3; next; }
+        /^[ \t]+rx data pkts:/ { rxp=$4; next; }
+        /^[ \t]+rx data bytes:/ { rxb=$4; next; }
+        /^[ \t]+tx pkts retries:/ { txret=$4; next; }
+        /^[ \t]+rx total pkts retried:/ { rxret=$5; next; }
+        /^[ \t]+rate of last tx pkt:/ {
+            txr=$6;
+            if (NF >= 9 && $8 == "-") txfb=$9;
+            next;
+        }
+        /^[ \t]+rate of last rx pkt:/ { rxr=$6; next; }
+        /^[ \t]+median tx rate:/ { mtxr=$4; next; }
+        /^[ \t]+median rx rate:/ { mrxr=$4; next; }
+        /^[ \t]+per antenna noise floor:/ {
+            for (i=5; i<=NF; i++) if ($i ~ /^-[0-9]+$/ && ($i+0) < 0) { noise=$i; break; }
+            next;
+        }
+        /^smoothed rssi:/ { rssi=$3; next; }
+        /^link bandwidth =/ { width=$4; next; }
+        /^Max Rate =/ { maxr=$4; next; }
+        /BSS-Transition/ { add_cap("BSS-Transition"); next; }
+        /^RRM capability =/ { if ($4 != "0x0") add_cap("RRM"); next; }
+        END { flush_sta(); }
+    ' /proc/net/arp "$tmp_sta" 2>/dev/null
+    rm -f "$tmp_sta"
+    printf '],'
+
+    # 6. Cached LLDP state & upstream neighbor from norvi-lldpd
+    printf '"lldp":'
+    if [ -s "$LLDP_JSON" ]; then
+        tr -d '\r\n' < "$LLDP_JSON"
+    else
+        printf 'null'
+    fi
+
+    # 7. Active control state (LEDs, blocklist, rate limits, vlan-ap enabled)
+    pwr_b=$(read_one /sys/class/leds/PWR_W/brightness)
+    pwr_t=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/class/leds/PWR_W/trigger 2>/dev/null)
+    led_m=$(read_one "$LED_MODE_FILE")
+    if [ -z "$led_m" ]; then
+        if [ "$pwr_t" = "timer" ]; then led_m="locate"
+        elif [ "$pwr_b" = "0" ]; then led_m="off"
+        else led_m="normal"
+        fi
+    fi
+
+    blocked_json=$(ebtables -L NORVI_CLIENT_BLOCK 2>/dev/null | awk '
+        function p2(x) { x=tolower(x); return (length(x)==1 ? "0" x : x); }
+        /-s / {
+            for (i=1; i<=NF; i++) if ($i == "-s") {
+                n = split($(i+1), o, ":");
+                if (n == 6) {
+                    m = p2(o[1])":"p2(o[2])":"p2(o[3])":"p2(o[4])":"p2(o[5])":"p2(o[6]);
+                    if (!(m in seen)) { seen[m]=1; if (cnt++) printf ","; printf "\"%s\"", m; }
+                }
+            }
+        }')
+
+    rl_vaps=""; rl_clients=""
+    if [ -s "$RL_DB" ]; then
+        while IFS='|' read -r rkind rtgt rdn rup; do
+            case "$rkind" in
+                VAP)
+                    [ -n "$rl_vaps" ] && rl_vaps="${rl_vaps},"
+                    rl_vaps="${rl_vaps}{\"ifname\":\"$(json_esc "$rtgt")\",\"down_kbps\":$(num_or_null "$rdn"),\"up_kbps\":$(num_or_null "$rup")}"
+                    ;;
+                CLIENT)
+                    [ -n "$rl_clients" ] && rl_clients="${rl_clients},"
+                    rl_clients="${rl_clients}{\"mac\":\"$(json_esc "$rtgt")\",\"down_kbps\":$(num_or_null "$rdn"),\"up_kbps\":$(num_or_null "$rup")}"
+                    ;;
+            esac
+        done < "$RL_DB"
+    fi
+
+    vap_en="false"
+    steer_pol="off"
+    steer_cnt=0
+    trusted_cnt=0
+    if [ -r "$VLAN_CONF" ]; then
+        grep -q '^ENABLED=1' "$VLAN_CONF" 2>/dev/null && vap_en="true"
+        sp_val=$(awk -F= '/^STEER_POLICY=/ {print $2; exit}' "$VLAN_CONF" 2>/dev/null | tr -d '\r')
+        [ -n "$sp_val" ] && steer_pol="$sp_val"
+        steer_cnt=$(grep -c '^STEER_MAC|' "$VLAN_CONF" 2>/dev/null || true)
+        [ -n "$steer_cnt" ] || steer_cnt=0
+        trusted_cnt=$(grep -c '^TRUSTED_MAC|' "$VLAN_CONF" 2>/dev/null || true)
+        [ -n "$trusted_cnt" ] || trusted_cnt=0
+    fi
+
+    printf ',"control_state":{"leds":{"mode":"%s","pwr_w_brightness":%s,"pwr_w_trigger":"%s"},"blocked_macs":[%s],"rate_limits":{"vaps":[%s],"clients":[%s]},"vlan_ap_enabled":%s,"steer_policy":"%s","steered_macs":%s,"trusted_macs":%s}}\n' \
+        "$(json_esc "$led_m")" "$(num_or_null "$pwr_b")" "$(json_esc "$pwr_t")" \
+        "$blocked_json" "$rl_vaps" "$rl_clients" "$vap_en" "$(json_esc "$steer_pol")" "$(num_or_null "$steer_cnt")" "$(num_or_null "$trusted_cnt")"
+}
+
+# ==============================================================================
+# 2. HARDWARE FRONT-PANEL LED CONTROL
+# ==============================================================================
+emit_led_status_json() {
+    _act="$1"; _mode="$2"
+    printf '{"ok":true,"action":"%s","mode":"%s","leds":{' "$(json_esc "$_act")" "$(json_esc "$_mode")"
+    first=1
+    for l in $LED_LIST; do
+        [ -d "/sys/class/leds/$l" ] || continue
+        b=$(read_one "/sys/class/leds/$l/brightness")
+        t=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "/sys/class/leds/$l/trigger" 2>/dev/null)
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        printf '"%s":{"brightness":%s,"trigger":"%s"}' "$l" "$(num_or_null "$b")" "$(json_esc "$t")"
+    done
+    printf '}}\n'
+}
+
+cmd_led() {
+    mode="$1"
+    persist="$2"
+    ops_forbid_persist "$persist"
+    case "$mode" in
+        status)
+            m=$(read_one "$LED_MODE_FILE")
+            [ -n "$m" ] || m="normal"
+            emit_led_status_json "status" "$m"
+            ;;
+        off)
+            if [ ! -f "$LED_SAVED" ]; then
+                : > "$LED_SAVED"
+                for l in $LED_LIST; do
+                    [ -d "/sys/class/leds/$l" ] || continue
+                    echo "$l $(read_one "/sys/class/leds/$l/brightness")" >> "$LED_SAVED"
+                done
+            fi
+            for l in $LED_LIST; do
+                [ -d "/sys/class/leds/$l" ] || continue
+                echo none > "/sys/class/leds/$l/trigger" 2>/dev/null || true
+                echo 0 > "/sys/class/leds/$l/brightness" 2>/dev/null || true
+            done
+            echo "off" > "$LED_MODE_FILE"
+            [ "$persist" = "--persist" ] && set_ap_conf_kv "LED_MODE" "off"
+            emit_led_status_json "off" "off"
+            ;;
+        on|restore)
+            if [ -f "$LED_SAVED" ]; then
+                while read -r l val; do
+                    [ -d "/sys/class/leds/$l" ] || continue
+                    echo none > "/sys/class/leds/$l/trigger" 2>/dev/null || true
+                    echo "$val" > "/sys/class/leds/$l/brightness" 2>/dev/null || true
+                done < "$LED_SAVED"
+                rm -f "$LED_SAVED"
+            else
+                for l in PWR_W WAN_W WPS; do
+                    [ -d "/sys/class/leds/$l" ] || continue
+                    echo none > "/sys/class/leds/$l/trigger" 2>/dev/null || true
+                    echo 255 > "/sys/class/leds/$l/brightness" 2>/dev/null || true
+                done
+            fi
+            echo "normal" > "$LED_MODE_FILE"
+            [ "$persist" = "--persist" ] && set_ap_conf_kv "LED_MODE" "normal"
+            emit_led_status_json "$mode" "normal"
+            ;;
+        locate)
+            if [ ! -f "$LED_SAVED" ]; then
+                : > "$LED_SAVED"
+                for l in $LED_LIST; do
+                    [ -d "/sys/class/leds/$l" ] || continue
+                    echo "$l $(read_one "/sys/class/leds/$l/brightness")" >> "$LED_SAVED"
+                done
+            fi
+            for l in PWR_W WAN_W WPS; do
+                [ -d "/sys/class/leds/$l" ] || continue
+                echo timer > "/sys/class/leds/$l/trigger" 2>/dev/null || true
+                echo 250 > "/sys/class/leds/$l/delay_on" 2>/dev/null || true
+                echo 250 > "/sys/class/leds/$l/delay_off" 2>/dev/null || true
+            done
+            echo "locate" > "$LED_MODE_FILE"
+            emit_led_status_json "locate" "locate"
+            ;;
+        *)
+            printf '{"ok":false,"error":"Usage: norvi-ap-ctl led {on|off|locate|restore|status} [--persist]"}\n'
+            exit 1
+            ;;
+    esac
+}
+
+# ==============================================================================
+# 3. CLIENT OPERATIONS (kick / block / unblock / blocklist / steer)
+# ==============================================================================
+kick_internal() {
+    _mac="$1"
+    _signaled=""
+    for dir in $HAPD_DIRS; do
+        [ -d "$dir" ] || continue
+        for sock in "$dir"/wl*; do
+            [ -S "$sock" ] || continue
+            iface=$(basename "$sock")
+            if hostapd_cli -p "$dir" -i "$iface" deauthenticate "$_mac" >/dev/null 2>&1; then
+                [ -n "$_signaled" ] && _signaled="${_signaled},"
+                _signaled="${_signaled}\"${iface}\""
+            fi
+        done
+    done
+    printf '%s' "$_signaled"
+}
+
+cmd_kick() {
+    mac=$(norm_mac "$1")
+    if ! is_valid_mac "$mac"; then
+        printf '{"ok":false,"error":"invalid MAC address"}\n'
+        exit 1
+    fi
+    sig=$(kick_internal "$mac")
+    printf '{"ok":true,"action":"kick","mac":"%s","vaps_signaled":[%s]}\n' "$mac" "$sig"
+}
+
+block_apply_mac() {
+    _mac="$1"
+    if ! ebtables -L NORVI_CLIENT_BLOCK >/dev/null 2>&1; then
+        ebtables -N NORVI_CLIENT_BLOCK -P RETURN 2>/dev/null || return 1
+    fi
+    if ! ebtables -L FORWARD 2>/dev/null | grep -q "NORVI_CLIENT_BLOCK"; then
+        ebtables -I FORWARD 1 -j NORVI_CLIENT_BLOCK 2>/dev/null || return 1
+    fi
+    if ! ebtables -L INPUT 2>/dev/null | grep -q "NORVI_CLIENT_BLOCK"; then
+        ebtables -I INPUT 1 -j NORVI_CLIENT_BLOCK 2>/dev/null || return 1
+    fi
+    # Deduplicate before adding
+    while ebtables -D NORVI_CLIENT_BLOCK -s "$_mac" -j DROP >/dev/null 2>&1; do :; done
+    while ebtables -D NORVI_CLIENT_BLOCK -d "$_mac" -j DROP >/dev/null 2>&1; do :; done
+    ebtables -A NORVI_CLIENT_BLOCK -s "$_mac" -j DROP 2>/dev/null || return 1
+    ebtables -A NORVI_CLIENT_BLOCK -d "$_mac" -j DROP 2>/dev/null || return 1
+    fc flush --mac "$_mac" >/dev/null 2>&1 || true
+    kick_internal "$_mac" >/dev/null 2>&1 || true
+    return 0
+}
+
+cmd_block() {
+    mac=$(norm_mac "$1")
+    persist="$2"
+    ops_forbid_persist "$persist"
+    if ! is_valid_mac "$mac"; then
+        printf '{"ok":false,"error":"invalid MAC address"}\n'
+        exit 1
+    fi
+    run_rl_locked _block_locked "$mac" "$persist"
+}
+
+cmd_block_locked() {
+    mac="$1"
+    persist="$2"
+    ops_forbid_persist "$persist"
+    if ! block_apply_mac "$mac"; then
+        printf '{"ok":false,"action":"block","mac":"%s","error":"ebtables block installation failed"}\n' "$mac"
+        return 1
+    fi
+    persisted="false"
+    if [ "$persist" = "--persist" ]; then
+        mkdir -p "$DATA_DIR" 2>/dev/null || { printf '{"ok":false,"action":"block","mac":"%s","error":"cannot create data dir"}\n' "$mac"; return 1; }
+        chmod 700 "$DATA_DIR" 2>/dev/null || true
+        _btmp="${BLOCK_PERSIST}.tmp.$$"
+        umask 077
+        if [ -f "$BLOCK_PERSIST" ]; then
+            grep -vx "$mac" "$BLOCK_PERSIST" > "$_btmp" 2>/dev/null || true
+        else
+            : > "$_btmp"
+        fi
+        printf '%s\n' "$mac" >> "$_btmp" || { rm -f "$_btmp"; printf '{"ok":false,"action":"block","mac":"%s","error":"failed to persist blocklist"}\n' "$mac"; return 1; }
+        chmod 600 "$_btmp" 2>/dev/null || true
+        mv -f "$_btmp" "$BLOCK_PERSIST" || { rm -f "$_btmp"; printf '{"ok":false,"action":"block","mac":"%s","error":"failed to commit blocklist"}\n' "$mac"; return 1; }
+        persisted="true"
+    fi
+    printf '{"ok":true,"action":"block","mac":"%s","persisted":%s}\n' "$mac" "$persisted"
+}
+
+cmd_unblock() {
+    mac=$(norm_mac "$1")
+    if ! is_valid_mac "$mac"; then
+        printf '{"ok":false,"error":"invalid MAC address"}\n'
+        exit 1
+    fi
+    run_rl_locked _unblock_locked "$mac"
+}
+
+cmd_unblock_locked() {
+    mac="$1"
+    while ebtables -D NORVI_CLIENT_BLOCK -s "$mac" -j DROP >/dev/null 2>&1; do :; done
+    while ebtables -D NORVI_CLIENT_BLOCK -d "$mac" -j DROP >/dev/null 2>&1; do :; done
+    # Clean empty chain when last entry removed
+    if ebtables -L NORVI_CLIENT_BLOCK 2>/dev/null | grep -q "entries: 0"; then
+        while ebtables -D FORWARD -j NORVI_CLIENT_BLOCK >/dev/null 2>&1; do :; done
+        while ebtables -D INPUT -j NORVI_CLIENT_BLOCK >/dev/null 2>&1; do :; done
+        ebtables -X NORVI_CLIENT_BLOCK >/dev/null 2>&1 || true
+    fi
+    pers_mod="false"
+    # Ops role is runtime-only and must never modify /data/norvi/blocklist.txt
+    if [ "${NORVI_SSH_ROLE:-}" != "ops" ] && [ -f "$BLOCK_PERSIST" ]; then
+        _utmp="${BLOCK_PERSIST}.tmp.$$"
+        umask 077
+        grep -vx "$mac" "$BLOCK_PERSIST" > "$_utmp" 2>/dev/null || true
+        chmod 600 "$_utmp" 2>/dev/null || true
+        mv -f "$_utmp" "$BLOCK_PERSIST" || { rm -f "$_utmp"; printf '{"ok":false,"action":"unblock","mac":"%s","error":"failed to update persistent blocklist"}\n' "$mac"; return 1; }
+        pers_mod="true"
+    fi
+    fc flush --mac "$mac" >/dev/null 2>&1 || true
+    printf '{"ok":true,"action":"unblock","mac":"%s","persisted_modified":%s}\n' "$mac" "$pers_mod"
+}
+
+cmd_block_sync() {
+    run_rl_locked _block_sync_locked
+}
+
+cmd_block_sync_locked() {
+    cnt=0
+    fail=0
+    if [ -s "$BLOCK_PERSIST" ]; then
+        while IFS= read -r m || [ -n "$m" ]; do
+            m=$(norm_mac "$(printf '%s' "$m" | tr -d '\r\n ')")
+            is_valid_mac "$m" || continue
+            if block_apply_mac "$m"; then
+                cnt=$((cnt + 1))
+            else
+                fail=$((fail + 1))
+            fi
+        done < "$BLOCK_PERSIST"
+    fi
+    if [ "$fail" -ne 0 ]; then
+        printf '{"ok":false,"action":"block-sync","synced":%s,"failed":%s}\n' "$cnt" "$fail"
+        return 1
+    fi
+    printf '{"ok":true,"action":"block-sync","synced":%s}\n' "$cnt"
+}
+
+cmd_blocklist() {
+    live=$(ebtables -L NORVI_CLIENT_BLOCK 2>/dev/null | awk '
+        function p2(x) { x=tolower(x); return (length(x)==1 ? "0" x : x); }
+        /-s / {
+            for (i=1; i<=NF; i++) if ($i == "-s") {
+                n = split($(i+1), o, ":");
+                if (n == 6) {
+                    m = p2(o[1])":"p2(o[2])":"p2(o[3])":"p2(o[4])":"p2(o[5])":"p2(o[6]);
+                    if (!(m in seen)) { seen[m]=1; if (cnt++) printf ","; printf "\"%s\"", m; }
+                }
+            }
+        }')
+    pers=""
+    if [ -s "$BLOCK_PERSIST" ]; then
+        while IFS= read -r m || [ -n "$m" ]; do
+            m=$(norm_mac "$(printf '%s' "$m" | tr -d '\r\n ')")
+            is_valid_mac "$m" || continue
+            [ -n "$pers" ] && pers="${pers},"
+            pers="${pers}\"${m}\""
+        done < "$BLOCK_PERSIST"
+    fi
+    printf '{"ok":true,"live":[%s],"persisted":[%s]}\n' "$live" "$pers"
+}
+
+cmd_steer() {
+    mac=$(norm_mac "$1")
+    target=$(norm_mac "$2")
+    op_class="${3:-0}"
+    chan="${4:-0}"
+    if ! is_valid_mac "$mac" || ! is_valid_mac "$target"; then
+        printf '{"ok":false,"error":"Usage: norvi-ap-ctl steer <mac> <target_bssid> [op_class] [channel]"}\n'
+        exit 1
+    fi
+    is_nonneg_int "$op_class" || op_class=0
+    is_nonneg_int "$chan" || chan=0
+    for dir in $HAPD_DIRS; do
+        [ -d "$dir" ] || continue
+        for sock in "$dir"/wl*; do
+            [ -S "$sock" ] || continue
+            iface=$(basename "$sock")
+            if hostapd_cli -p "$dir" -i "$iface" list_sta 2>/dev/null | grep -qi "$mac"; then
+                rep=$(hostapd_cli -p "$dir" -i "$iface" bss_tm_req "$mac" "neighbor=${target},0x0000,${op_class},${chan},0" pref=1 abridged=1 2>&1)
+                rc=$?
+                ok="false"; [ "$rc" -eq 0 ] && echo "$rep" | grep -q "OK" && ok="true"
+                printf '{"ok":%s,"action":"steer","mac":"%s","vap":"%s","target_bssid":"%s","op_class":%s,"channel":%s,"reply":"%s"}\n' \
+                    "$ok" "$mac" "$iface" "$target" "$op_class" "$chan" "$(json_esc "$rep")"
+                [ "$ok" = "true" ] && return 0 || return 1
+            fi
+        done
+    done
+    printf '{"ok":false,"action":"steer","mac":"%s","error":"station_not_found"}\n' "$mac"
+    return 1
+}
+
+# ==============================================================================
+# 4. UNIFIED PER-VAP & PER-CLIENT RATE LIMITING (ebtables SKIPLOG + fc flush + tc htb/flower)
+# ==============================================================================
+calc_burst() {
+    _kbps="$1"
+    if [ "$_kbps" -gt 50000 ] 2>/dev/null; then
+        echo "256k"
+    elif [ "$_kbps" -gt 10000 ] 2>/dev/null; then
+        echo "128k"
+    else
+        echo "64k"
+    fi
+}
+
+ratelimit_reconcile() {
+    ensure_rl_dir || return 1
+    _rl_rc=0
+    # Collect all active wl* VAPs
+    all_vaps=""
+    for d in "$SYS_NET_DIR"/wl*; do
+        [ -d "$d" ] || continue
+        all_vaps="$all_vaps $(basename "$d")"
+    done
+
+    # Empty rules -> full teardown back to stock pfifo_fast + hardware Flow Cache
+    if [ ! -s "$RL_DB" ]; then
+        for v in $all_vaps; do
+            tc qdisc del dev "$v" root 2>/dev/null || true
+            tc qdisc del dev "$v" ingress 2>/dev/null || true
+        done
+        while ebtables -t filter -D FORWARD -j NORVI_RATE_SKIPLOG >/dev/null 2>&1; do :; done
+        ebtables -t filter -F NORVI_RATE_SKIPLOG >/dev/null 2>&1 || true
+        ebtables -t filter -X NORVI_RATE_SKIPLOG >/dev/null 2>&1 || true
+        rm -f "$RL_DIR/reconcile_failed"
+        return 0
+    fi
+
+    # Build ebtables SKIPLOG chain so Broadcom hardware Flow Cache never bypasses tc for limited targets
+    if ! ebtables -t filter -L NORVI_RATE_SKIPLOG >/dev/null 2>&1; then
+        ebtables -t filter -N NORVI_RATE_SKIPLOG -P RETURN 2>/dev/null || _rl_rc=1
+    fi
+    ebtables -t filter -F NORVI_RATE_SKIPLOG 2>/dev/null || _rl_rc=1
+    if ! ebtables -t filter -L FORWARD 2>/dev/null | grep -q "NORVI_RATE_SKIPLOG"; then
+        ebtables -t filter -I FORWARD 1 -j NORVI_RATE_SKIPLOG 2>/dev/null || _rl_rc=1
+    fi
+
+    has_c_down=0; has_c_up=0
+    while IFS='|' read -r rkind rtgt rdn rup; do
+        case "$rkind" in
+            VAP)
+                ebtables -t filter -A NORVI_RATE_SKIPLOG -i "$rtgt" -j SKIPLOG 2>/dev/null || _rl_rc=1
+                ebtables -t filter -A NORVI_RATE_SKIPLOG -o "$rtgt" -j SKIPLOG 2>/dev/null || _rl_rc=1
+                ;;
+            CLIENT)
+                ebtables -t filter -A NORVI_RATE_SKIPLOG -s "$rtgt" -j SKIPLOG 2>/dev/null || _rl_rc=1
+                ebtables -t filter -A NORVI_RATE_SKIPLOG -d "$rtgt" -j SKIPLOG 2>/dev/null || _rl_rc=1
+                [ "${rdn:-0}" -gt 0 ] 2>/dev/null && has_c_down=1
+                [ "${rup:-0}" -gt 0 ] 2>/dev/null && has_c_up=1
+                ;;
+        esac
+    done < "$RL_DB"
+
+    if ! ebtables -t filter -L FORWARD 2>/dev/null | grep -q "NORVI_RATE_SKIPLOG"; then
+        _rl_rc=1
+    fi
+
+    for v in $all_vaps; do
+        tc qdisc del dev "$v" root 2>/dev/null || true
+        tc qdisc del dev "$v" ingress 2>/dev/null || true
+
+        v_down=0; v_up=0
+        v_line=$(grep "^VAP|${v}|" "$RL_DB" 2>/dev/null | head -n 1)
+        if [ -n "$v_line" ]; then
+            v_down=$(printf '%s' "$v_line" | cut -d'|' -f3)
+            v_up=$(printf '%s' "$v_line" | cut -d'|' -f4)
+        fi
+        v_shaped=0
+
+        # Downlink (AP -> STA) via HTB + flower dst_mac
+        if [ "${v_down:-0}" -gt 0 ] 2>/dev/null || [ "$has_c_down" -eq 1 ]; then
+            v_shaped=1
+            root_rate="10000mbit"
+            if [ "${v_down:-0}" -gt 0 ] 2>/dev/null; then
+                root_rate="${v_down}kbit"
+            fi
+            if tc qdisc add dev "$v" root handle 1: htb default 999 2>/dev/null; then
+                tc class add dev "$v" parent 1: classid 1:1 htb rate "$root_rate" ceil "$root_rate" 2>/dev/null || _rl_rc=1
+                tc class add dev "$v" parent 1:1 classid 1:999 htb rate "$root_rate" ceil "$root_rate" 2>/dev/null || _rl_rc=1
+
+                slot=10
+                while IFS='|' read -r rkind rtgt rdn rup; do
+                    [ "$rkind" = "CLIENT" ] || continue
+                    [ "${rdn:-0}" -gt 0 ] 2>/dev/null || continue
+                    eff="$rdn"
+                    if [ "${v_down:-0}" -gt 0 ] 2>/dev/null && [ "$eff" -gt "$v_down" ]; then
+                        eff="$v_down"
+                    fi
+                    bst=$(calc_burst "$eff")
+                    tc class add dev "$v" parent 1:1 classid "1:${slot}" htb rate "${eff}kbit" ceil "${eff}kbit" burst "$bst" cburst "$bst" 2>/dev/null || _rl_rc=1
+                    tc filter add dev "$v" parent 1: protocol all prio 10 flower dst_mac "$rtgt" classid "1:${slot}" 2>/dev/null || _rl_rc=1
+                    slot=$((slot + 1))
+                done < "$RL_DB"
+                tc qdisc show dev "$v" 2>/dev/null | grep -q "htb 1:" || _rl_rc=1
+            else
+                _rl_rc=1
+            fi
+        fi
+
+        # Uplink (STA -> AP) via ingress + flower src_mac police (and optional VAP-wide u32 police)
+        if [ "${v_up:-0}" -gt 0 ] 2>/dev/null || [ "$has_c_up" -eq 1 ]; then
+            v_shaped=1
+            if tc qdisc add dev "$v" handle ffff: ingress 2>/dev/null; then
+                while IFS='|' read -r rkind rtgt rdn rup; do
+                    [ "$rkind" = "CLIENT" ] || continue
+                    [ "${rup:-0}" -gt 0 ] 2>/dev/null || continue
+                    eff_up="$rup"
+                    if [ "${v_up:-0}" -gt 0 ] 2>/dev/null && [ "$eff_up" -gt "$v_up" ]; then
+                        eff_up="$v_up"
+                    fi
+                    bst=$(calc_burst "$eff_up")
+                    # conform-exceed drop/continue drops over-limit client packets and continues conforming traffic to prio 50 VAP aggregate policer
+                    tc filter add dev "$v" parent ffff: protocol all prio 10 flower src_mac "$rtgt" action police rate "${eff_up}kbit" burst "$bst" conform-exceed drop/continue flowid :1 2>/dev/null || _rl_rc=1
+                done < "$RL_DB"
+                if [ "${v_up:-0}" -gt 0 ] 2>/dev/null; then
+                    vbst=$(calc_burst "$v_up")
+                    tc filter add dev "$v" parent ffff: protocol all prio 50 u32 match u32 0 0 action police rate "${v_up}kbit" burst "$vbst" drop flowid :1 2>/dev/null || _rl_rc=1
+                fi
+                tc qdisc show dev "$v" 2>/dev/null | grep -q "ingress ffff:" || _rl_rc=1
+            else
+                _rl_rc=1
+            fi
+        fi
+
+        if [ "$v_shaped" -eq 1 ]; then
+            fc flush --if "$v" >/dev/null 2>&1 || true
+        fi
+    done
+
+    # Flush hardware Flow Cache entries for any individually rate-limited client MACs
+    while IFS='|' read -r rkind rtgt _rdn _rup; do
+        [ "$rkind" = "CLIENT" ] || continue
+        [ -n "$rtgt" ] && fc flush --mac "$rtgt" >/dev/null 2>&1 || true
+    done < "$RL_DB"
+
+    if [ "$_rl_rc" -eq 0 ]; then
+        rm -f "$RL_DIR/reconcile_failed"
+    else
+        date +%s > "$RL_DIR/reconcile_failed" 2>/dev/null || true
+    fi
+    return "$_rl_rc"
+}
+
+rl_db_upsert() {
+    _file="$1"; _kind="$2"; _tgt="$3"; _dn="$4"; _up="$5"
+    mkdir -p "$(dirname "$_file")" 2>/dev/null || return 1
+    _tmp="${_file}.tmp.$$"
+    umask 077
+    if [ -f "$_file" ]; then
+        grep -v "^${_kind}|${_tgt}|" "$_file" > "$_tmp" 2>/dev/null || true
+    else
+        : > "$_tmp"
+    fi
+    if [ "$_dn" -gt 0 ] || [ "$_up" -gt 0 ]; then
+        printf '%s|%s|%s|%s\n' "$_kind" "$_tgt" "$_dn" "$_up" >> "$_tmp" || { rm -f "$_tmp"; return 1; }
+    fi
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$_file" || { rm -f "$_tmp"; return 1; }
+    return 0
+}
+
+rl_db_remove() {
+    _file="$1"; _kind="$2"; _tgt="$3"
+    [ -f "$_file" ] || return 0
+    _tmp="${_file}.tmp.$$"
+    umask 077
+    grep -v "^${_kind}|${_tgt}|" "$_file" > "$_tmp" 2>/dev/null || true
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$_file" || { rm -f "$_tmp"; return 1; }
+    return 0
+}
+
+cmd_ratelimit_vap() {
+    iface="$1"; dn="${2:-0}"; up="${3:-0}"; persist="$4"
+    ops_forbid_persist "$persist"
+    case "$iface" in wl[0-2]|wl[0-2].[1-7]) ;; *)
+        printf '{"ok":false,"error":"invalid VAP interface name"}\n'; exit 1 ;;
+    esac
+    if [ ! -d "$SYS_NET_DIR/$iface" ]; then
+        printf '{"ok":false,"error":"interface %s does not exist"}\n' "$(json_esc "$iface")"; exit 1
+    fi
+    if ! is_nonneg_int "$dn" || ! is_nonneg_int "$up"; then
+        printf '{"ok":false,"error":"down_kbps and up_kbps must be non-negative integers"}\n'; exit 1
+    fi
+    run_rl_locked _ratelimit_vap_locked "$iface" "$dn" "$up" "$persist"
+}
+
+cmd_ratelimit_vap_locked() {
+    iface="$1"; dn="$2"; up="$3"; persist="$4"
+    ops_forbid_persist "$persist"
+    rl_db_upsert "$RL_DB" "VAP" "$iface" "$dn" "$up" || { printf '{"ok":false,"action":"ratelimit-vap","error":"failed to update rules.db"}\n'; return 1; }
+    persisted="false"
+    if [ "$persist" = "--persist" ]; then
+        rl_db_upsert "$RL_PERSIST" "VAP" "$iface" "$dn" "$up" || { printf '{"ok":false,"action":"ratelimit-vap","error":"failed to update persistent ratelimits"}\n'; return 1; }
+        persisted="true"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-vap","ifname":"%s","down_kbps":%s,"up_kbps":%s,"persisted":%s,"error":"tc or ebtables reconciliation failed"}\n' \
+            "$iface" "$dn" "$up" "$persisted"
+        return 1
+    fi
+    fc flush --if "$iface" >/dev/null 2>&1 || true
+    printf '{"ok":true,"action":"ratelimit-vap","ifname":"%s","down_kbps":%s,"up_kbps":%s,"persisted":%s}\n' \
+        "$iface" "$dn" "$up" "$persisted"
+}
+
+cmd_ratelimit_vap_clear() {
+    iface="$1"
+    [ -n "$iface" ] || { printf '{"ok":false,"error":"missing ifname"}\n'; exit 1; }
+    run_rl_locked _ratelimit_vap_clear_locked "$iface"
+}
+
+cmd_ratelimit_vap_clear_locked() {
+    iface="$1"
+    rl_db_remove "$RL_DB" "VAP" "$iface" || { printf '{"ok":false,"action":"ratelimit-vap-clear","error":"failed to update rules.db"}\n'; return 1; }
+    pers_mod="false"
+    if [ "${NORVI_SSH_ROLE:-}" != "ops" ] && [ -f "$RL_PERSIST" ]; then
+        rl_db_remove "$RL_PERSIST" "VAP" "$iface" || { printf '{"ok":false,"action":"ratelimit-vap-clear","error":"failed to update persistent ratelimits"}\n'; return 1; }
+        pers_mod="true"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-vap-clear","ifname":"%s","error":"tc or ebtables reconciliation failed"}\n' "$(json_esc "$iface")"
+        return 1
+    fi
+    fc flush --if "$iface" >/dev/null 2>&1 || true
+    printf '{"ok":true,"action":"ratelimit-vap-clear","ifname":"%s","persisted_modified":%s}\n' "$(json_esc "$iface")" "$pers_mod"
+}
+
+cmd_ratelimit_client() {
+    mac=$(norm_mac "$1"); dn="${2:-0}"; up="${3:-0}"; persist="$4"
+    ops_forbid_persist "$persist"
+    if ! is_valid_mac "$mac"; then
+        printf '{"ok":false,"error":"invalid MAC address"}\n'; exit 1
+    fi
+    if ! is_nonneg_int "$dn" || ! is_nonneg_int "$up"; then
+        printf '{"ok":false,"error":"down_kbps and up_kbps must be non-negative integers"}\n'; exit 1
+    fi
+    run_rl_locked _ratelimit_client_locked "$mac" "$dn" "$up" "$persist"
+}
+
+cmd_ratelimit_client_locked() {
+    mac="$1"; dn="$2"; up="$3"; persist="$4"
+    ops_forbid_persist "$persist"
+    rl_db_upsert "$RL_DB" "CLIENT" "$mac" "$dn" "$up" || { printf '{"ok":false,"action":"ratelimit-client","error":"failed to update rules.db"}\n'; return 1; }
+    persisted="false"
+    if [ "$persist" = "--persist" ]; then
+        rl_db_upsert "$RL_PERSIST" "CLIENT" "$mac" "$dn" "$up" || { printf '{"ok":false,"action":"ratelimit-client","error":"failed to update persistent ratelimits"}\n'; return 1; }
+        persisted="true"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-client","mac":"%s","down_kbps":%s,"up_kbps":%s,"persisted":%s,"error":"tc or ebtables reconciliation failed"}\n' \
+            "$mac" "$dn" "$up" "$persisted"
+        return 1
+    fi
+    fc flush --mac "$mac" >/dev/null 2>&1 || true
+    printf '{"ok":true,"action":"ratelimit-client","mac":"%s","down_kbps":%s,"up_kbps":%s,"persisted":%s}\n' \
+        "$mac" "$dn" "$up" "$persisted"
+}
+
+cmd_ratelimit_client_clear() {
+    mac=$(norm_mac "$1")
+    if ! is_valid_mac "$mac"; then
+        printf '{"ok":false,"error":"invalid MAC address"}\n'; exit 1
+    fi
+    run_rl_locked _ratelimit_client_clear_locked "$mac"
+}
+
+cmd_ratelimit_client_clear_locked() {
+    mac="$1"
+    rl_db_remove "$RL_DB" "CLIENT" "$mac" || { printf '{"ok":false,"action":"ratelimit-client-clear","error":"failed to update rules.db"}\n'; return 1; }
+    pers_mod="false"
+    if [ "${NORVI_SSH_ROLE:-}" != "ops" ] && [ -f "$RL_PERSIST" ]; then
+        rl_db_remove "$RL_PERSIST" "CLIENT" "$mac" || { printf '{"ok":false,"action":"ratelimit-client-clear","error":"failed to update persistent ratelimits"}\n'; return 1; }
+        pers_mod="true"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-client-clear","mac":"%s","error":"tc or ebtables reconciliation failed"}\n' "$mac"
+        return 1
+    fi
+    fc flush --mac "$mac" >/dev/null 2>&1 || true
+    printf '{"ok":true,"action":"ratelimit-client-clear","mac":"%s","persisted_modified":%s}\n' "$mac" "$pers_mod"
+}
+
+cmd_ratelimit_sync() {
+    run_rl_locked _ratelimit_sync_locked
+}
+
+cmd_ratelimit_sync_locked() {
+    ensure_rl_dir || { printf '{"ok":false,"action":"ratelimit-sync","error":"cannot prepare ratelimit dir"}\n'; return 1; }
+    if [ -s "$RL_PERSIST" ]; then
+        while IFS='|' read -r rkind rtgt rdn rup; do
+            [ -n "$rkind" ] && [ -n "$rtgt" ] || continue
+            rl_db_upsert "$RL_DB" "$rkind" "$rtgt" "${rdn:-0}" "${rup:-0}" || return 1
+        done < "$RL_PERSIST"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-sync","error":"tc or ebtables reconciliation failed"}\n'
+        return 1
+    fi
+    printf '{"ok":true,"action":"ratelimit-sync"}\n'
+}
+
+# Runtime-preserving reconcile: seeds rules.db from RL_PERSIST ONLY on first boot (! -f rules.db),
+# never overwriting live runtime overrides.
+cmd_ratelimit_reconcile() {
+    run_rl_locked _ratelimit_reconcile_locked
+}
+
+cmd_ratelimit_reconcile_locked() {
+    ensure_rl_dir || { printf '{"ok":false,"action":"ratelimit-reconcile","error":"cannot prepare ratelimit dir"}\n'; return 1; }
+    seeded="false"
+    if [ ! -f "$RL_DB" ] && [ -s "$RL_PERSIST" ]; then
+        while IFS='|' read -r rkind rtgt rdn rup; do
+            [ -n "$rkind" ] && [ -n "$rtgt" ] || continue
+            rl_db_upsert "$RL_DB" "$rkind" "$rtgt" "${rdn:-0}" "${rup:-0}" || return 1
+        done < "$RL_PERSIST"
+        seeded="true"
+    fi
+    if ! ratelimit_reconcile; then
+        printf '{"ok":false,"action":"ratelimit-reconcile","seeded":%s,"error":"tc or ebtables reconciliation failed"}\n' "$seeded"
+        return 1
+    fi
+    printf '{"ok":true,"action":"ratelimit-reconcile","seeded":%s}\n' "$seeded"
+}
+
+cmd_ratelimit_list() {
+    v_json=""; c_json=""
+    if [ -s "$RL_DB" ]; then
+        while IFS='|' read -r rkind rtgt rdn rup; do
+            case "$rkind" in
+                VAP)
+                    [ -n "$v_json" ] && v_json="${v_json},"
+                    v_json="${v_json}{\"ifname\":\"$(json_esc "$rtgt")\",\"down_kbps\":$(num_or_null "$rdn"),\"up_kbps\":$(num_or_null "$rup")}"
+                    ;;
+                CLIENT)
+                    [ -n "$c_json" ] && c_json="${c_json},"
+                    c_json="${c_json}{\"mac\":\"$(json_esc "$rtgt")\",\"down_kbps\":$(num_or_null "$rdn"),\"up_kbps\":$(num_or_null "$rup")}"
+                    ;;
+            esac
+        done < "$RL_DB"
+    fi
+    printf '{"ok":true,"vaps":[%s],"clients":[%s]}\n' "$v_json" "$c_json"
+}
+
+# ==============================================================================
+# 5. ATOMIC CONFIG & PSK MANAGEMENT (FOR OMADA SET_REQUEST OVER SSH)
+# ==============================================================================
+is_safe_key_name() {
+    case "$1" in
+        ""|*/*|.*|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) [ "${#1}" -le 64 ] ;;
+    esac
+}
+
+cmd_psk_set() {
+    name="$1"
+    if ! is_safe_key_name "$name"; then
+        printf '{"ok":false,"error":"invalid key filename (allowed: A-Za-z0-9._-, max 64)"}\n'
+        exit 1
+    fi
+    mkdir -p "$KEYS_DIR" 2>/dev/null || { printf '{"ok":false,"error":"cannot create keys dir"}\n'; exit 1; }
+    chmod 700 "$DATA_DIR" "$KEYS_DIR" 2>/dev/null || { printf '{"ok":false,"error":"cannot secure keys dir"}\n'; exit 1; }
+    ensure_ctl_dir || { printf '{"ok":false,"error":"cannot prepare control dir"}\n'; exit 1; }
+
+    # Read bounded stdin BEFORE taking transaction lock so stalled peers cannot hold the lock
+    umask 077
+    tmpf=$(mktemp "${KEYS_DIR}/.${name}.XXXXXX") || { printf '{"ok":false,"error":"mktemp failed"}\n'; exit 1; }
+    trap 'rm -f "$tmpf"; exit 130' INT TERM
+    trap 'rm -f "$tmpf"' EXIT
+    read_bounded_stdin "$tmpf" "$MAX_CONF_BYTES"
+    rb_rc=$?
+    if [ "$rb_rc" -eq 2 ]; then
+        printf '{"ok":false,"error":"key payload exceeds %s byte limit"}\n' "$MAX_CONF_BYTES"
+        exit 1
+    elif [ "$rb_rc" -ne 0 ] || [ ! -s "$tmpf" ]; then
+        printf '{"ok":false,"error":"empty or unreadable key content on stdin"}\n'
+        exit 1
+    fi
+    run_ctl_locked _psk_set_locked "$name" "$tmpf"
+    rc=$?
+    rm -f "$tmpf"
+    trap - EXIT INT TERM
+    return "$rc"
+}
+
+cmd_psk_set_locked() {
+    name="$1"
+    tmpf="$2"
+    if [ ! -f "${KEYS_DIR}/${name}" ]; then
+        existing_n=$(find "$KEYS_DIR" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l | tr -d ' ')
+        if [ "${existing_n:-0}" -ge "$MAX_PSK_FILES" ]; then
+            printf '{"ok":false,"error":"PSK file quota exceeded (max %s)"}\n' "$MAX_PSK_FILES"
+            return 1
+        fi
+    fi
+    if ! chmod 600 "$tmpf" || ! mv -f "$tmpf" "${KEYS_DIR}/${name}"; then
+        printf '{"ok":false,"error":"failed to commit key file"}\n'
+        return 1
+    fi
+    printf '{"ok":true,"action":"psk-set","path":"%s/%s"}\n' "$KEYS_DIR" "$name"
+}
+
+cmd_psk_del() {
+    name="$1"
+    if ! is_safe_key_name "$name"; then
+        printf '{"ok":false,"error":"invalid key filename"}\n'
+        exit 1
+    fi
+    run_ctl_locked _psk_del_locked "$name"
+}
+
+cmd_psk_del_locked() {
+    name="$1"
+    rm -f "${KEYS_DIR}/${name}"
+    printf '{"ok":true,"action":"psk-del","path":"%s/%s"}\n' "$KEYS_DIR" "$name"
+}
+
+cmd_config_validate() {
+    ensure_ctl_dir || { printf '{"ok":false,"error":"cannot create control dir"}\n'; exit 1; }
+    umask 077
+    tmpf=$(mktemp "$CTL_DIR/val.XXXXXX") || { printf '{"ok":false,"error":"mktemp failed"}\n'; exit 1; }
+    trap 'rm -f "$tmpf"; exit 130' INT TERM
+    trap 'rm -f "$tmpf"' EXIT
+    read_bounded_stdin "$tmpf" "$MAX_CONF_BYTES"
+    rb_rc=$?
+    if [ "$rb_rc" -eq 2 ]; then
+        printf '{"ok":false,"error":"config payload exceeds %s byte limit"}\n' "$MAX_CONF_BYTES"
+        return 1
+    elif [ "$rb_rc" -ne 0 ]; then
+        printf '{"ok":false,"error":"failed to read config stdin"}\n'
+        return 1
+    fi
+    out=$("$VLAN_AP_BIN" validate "$tmpf" 2>&1)
+    rc=$?
+    rm -f "$tmpf"
+    trap - EXIT INT TERM
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
+cmd_config_apply() {
+    mkdir -p "$DATA_DIR" 2>/dev/null || { printf '{"ok":false,"action":"config-apply","error":"cannot create data dir"}\n'; return 1; }
+    chmod 700 "$DATA_DIR" 2>/dev/null || { printf '{"ok":false,"action":"config-apply","error":"cannot secure data dir"}\n'; return 1; }
+    ensure_ctl_dir || { printf '{"ok":false,"action":"config-apply","error":"cannot create control dir"}\n'; return 1; }
+
+    # Acquire & pre-validate stdin BEFORE taking transaction lock (prevents stalled-stdin lock DoS)
+    umask 077
+    stg=$(mktemp "$DATA_DIR/.vlan-ap.conf.XXXXXX") || {
+        printf '{"ok":false,"action":"config-apply","error":"mktemp failed"}\n'
+        return 1
+    }
+    trap 'rm -f "$stg"; exit 130' INT TERM
+    trap 'rm -f "$stg"' EXIT
+    read_bounded_stdin "$stg" "$MAX_CONF_BYTES"
+    rb_rc=$?
+    if [ "$rb_rc" -eq 2 ]; then
+        printf '{"ok":false,"action":"config-apply","stage":"read","error":"config payload exceeds %s byte limit"}\n' "$MAX_CONF_BYTES"
+        return 1
+    elif [ "$rb_rc" -ne 0 ]; then
+        printf '{"ok":false,"action":"config-apply","stage":"read","error":"failed to read config stdin"}\n'
+        return 1
+    fi
+    val_out=$("$VLAN_AP_BIN" validate "$stg" 2>&1)
+    val_rc=$?
+    if [ "$val_rc" -ne 0 ]; then
+        printf '{"ok":false,"action":"config-apply","stage":"validate","validation":%s}\n' "$val_out"
+        return 1
+    fi
+
+    run_ctl_locked _config_apply_locked "$stg"
+    rc=$?
+    rm -f "$stg"
+    trap - EXIT INT TERM
+    return "$rc"
+}
+
+cmd_config_apply_locked() {
+    stg="$1"
+    trap '' INT TERM
+    trap 'rm -f "$stg"' EXIT
+
+    # Re-validate under flock to eliminate PSK-deletion TOCTOU between read and commit
+    val_out=$("$VLAN_AP_BIN" validate "$stg" 2>&1)
+    val_rc=$?
+    if [ "$val_rc" -ne 0 ]; then
+        printf '{"ok":false,"action":"config-apply","stage":"validate","validation":%s}\n' "$val_out"
+        return 1
+    fi
+
+    had_prev=0
+    if [ -f "$VLAN_CONF" ]; then
+        bak_tmp=$(mktemp "$DATA_DIR/.vlan-ap.prev.XXXXXX") || {
+            printf '{"ok":false,"action":"config-apply","stage":"backup","error":"mktemp backup failed"}\n'
+            return 1
+        }
+        if ! cp "$VLAN_CONF" "$bak_tmp" || ! chmod 600 "$bak_tmp" || ! mv -f "$bak_tmp" "${VLAN_CONF}.prev"; then
+            rm -f "$bak_tmp"
+            printf '{"ok":false,"action":"config-apply","stage":"backup","error":"failed to backup existing config"}\n'
+            return 1
+        fi
+        had_prev=1
+    fi
+
+    cand_sha=$(sha256sum "$stg" 2>/dev/null | awk '{print $1}')
+    if ! chmod 600 "$stg" || ! mv -f "$stg" "$VLAN_CONF"; then
+        printf '{"ok":false,"action":"config-apply","stage":"commit","error":"atomic rename failed"}\n'
+        return 1
+    fi
+
+    "$VLAN_AP_BIN" apply >/dev/null 2>&1
+    app_rc=$?
+    rollback_status="none"
+    rolled_back="false"
+    if [ "$app_rc" -ne 0 ]; then
+        if [ "$had_prev" -eq 1 ] && [ -f "${VLAN_CONF}.prev" ]; then
+            rb_tmp=$(mktemp "$DATA_DIR/.vlan-ap.rb.XXXXXX" 2>/dev/null || true)
+            if [ -n "$rb_tmp" ] && cp "${VLAN_CONF}.prev" "$rb_tmp" 2>/dev/null && chmod 600 "$rb_tmp" 2>/dev/null && mv -f "$rb_tmp" "$VLAN_CONF" 2>/dev/null; then
+                if "$VLAN_AP_BIN" apply >/dev/null 2>&1; then
+                    rollback_status="recovered"
+                    rolled_back="true"
+                else
+                    rollback_status="file_restored_apply_failed"
+                fi
+            else
+                rm -f "$rb_tmp"
+                rollback_status="restore_failed"
+            fi
+        else
+            # First-apply failure with no previous config: remove failed candidate & stop partial state
+            rm -f "$VLAN_CONF"
+            "$VLAN_AP_BIN" stop >/dev/null 2>&1 || true
+            rollback_status="removed_first_apply"
+        fi
+    fi
+
+    active_sha=""
+    [ -f "$VLAN_CONF" ] && active_sha=$(sha256sum "$VLAN_CONF" 2>/dev/null | awk '{print $1}')
+
+    vaps_json=""
+    _mvf="${NORVI_VLAN_RUNDIR:-/var/run/norvi-vlan-ap}/managed_vaps"
+    if [ -f "$_mvf" ]; then
+        while IFS='|' read -r vif vvid; do
+            [ -n "$vif" ] || continue
+            [ -n "$vaps_json" ] && vaps_json="${vaps_json},"
+            vaps_json="${vaps_json}{\"ifname\":\"${vif}\",\"vlan_id\":${vvid}}"
+        done < "$_mvf"
+    fi
+    trap - EXIT INT TERM
+    ok="false"; [ "$app_rc" -eq 0 ] && ok="true"
+    printf '{"ok":%s,"action":"config-apply","candidate_sha256":"%s","active_sha256":"%s","rolled_back":%s,"rollback_status":"%s","validation":%s,"managed_vaps":[%s]}\n'         "$ok" "$(json_esc "$cand_sha")" "$(json_esc "$active_sha")" "$rolled_back" "$rollback_status" "$val_out" "$vaps_json"
+    return "$app_rc"
+}
+
+validate_lldp_conf() {
+    _f="$1"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line=$(printf '%s' "$_line" | tr -d '\r')
+        case "$_line" in
+            ""|\#*) continue ;;
+            *=*)
+                _k="${_line%%=*}"
+                _v="${_line#*=}"
+                case "$_k" in
+                    ENABLED|TX_ENABLED)
+                        case "$_v" in 0|1) ;; *) return 1 ;; esac ;;
+                    IFACE|MGMT_IFACE)
+                        case "$_v" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+                        [ "${#_v}" -le 15 ] || return 1 ;;
+                    INTERVAL)
+                        case "$_v" in ""|*[!0-9]*) return 1 ;; esac
+                        [ "${#_v}" -le 5 ] && [ "$_v" -ge 5 ] && [ "$_v" -le 3600 ] || return 1 ;;
+                    TTL)
+                        case "$_v" in ""|*[!0-9]*) return 1 ;; esac
+                        [ "${#_v}" -le 5 ] && [ "$_v" -ge 15 ] && [ "$_v" -le 65535 ] || return 1 ;;
+                    CHASSIS_MAC|SRC_MAC)
+                        case "$_v" in auto|iface|chassis) ;; *) is_valid_mac "$_v" || return 1 ;; esac ;;
+                    PORT_ID|PORT_DESC|SYS_NAME|SYS_DESC)
+                        case "$_v" in *[!A-Za-z0-9_.:/@\(\)\ -]*) return 1 ;; esac
+                        [ "${#_v}" -le 120 ] || return 1 ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            *) return 1 ;;
+        esac
+    done < "$_f"
+    return 0
+}
+
+cmd_lldp_config_apply() {
+    mkdir -p "$DATA_DIR" 2>/dev/null || { printf '{"ok":false,"action":"lldp-config-apply","error":"cannot create data dir"}\n'; return 1; }
+    chmod 700 "$DATA_DIR" 2>/dev/null || { printf '{"ok":false,"action":"lldp-config-apply","error":"cannot secure data dir"}\n'; return 1; }
+    umask 077
+    stg=$(mktemp "$DATA_DIR/.lldp.conf.XXXXXX") || { printf '{"ok":false,"error":"mktemp failed"}\n'; return 1; }
+    trap 'rm -f "$stg"; exit 130' INT TERM
+    trap 'rm -f "$stg"' EXIT
+    read_bounded_stdin "$stg" "$MAX_LLDP_BYTES"
+    rb_rc=$?
+    if [ "$rb_rc" -eq 2 ]; then
+        printf '{"ok":false,"action":"lldp-config-apply","error":"payload exceeds %s byte limit"}\n' "$MAX_LLDP_BYTES"
+        return 1
+    elif [ "$rb_rc" -ne 0 ]; then
+        printf '{"ok":false,"action":"lldp-config-apply","error":"failed to read stdin"}\n'
+        return 1
+    fi
+    if ! validate_lldp_conf "$stg"; then
+        printf '{"ok":false,"action":"lldp-config-apply","error":"invalid lldp.conf schema or numeric range"}\n'
+        return 1
+    fi
+    run_ctl_locked _lldp_config_apply_locked "$stg"
+    rc=$?
+    rm -f "$stg"
+    trap - EXIT INT TERM
+    return "$rc"
+}
+
+cmd_lldp_config_apply_locked() {
+    stg="$1"
+    if ! chmod 600 "$stg" || ! mv -f "$stg" "$LLDP_CONF"; then
+        printf '{"ok":false,"action":"lldp-config-apply","error":"atomic commit failed"}\n'
+        return 1
+    fi
+    reloaded="false"
+    if [ -f /var/run/norvi-lldp/lldpd.pid ]; then
+        lpid=$(cat /var/run/norvi-lldp/lldpd.pid 2>/dev/null)
+        if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
+            kill -HUP "$lpid" 2>/dev/null && reloaded="true"
+        fi
+    fi
+    if [ "$reloaded" = "false" ] && [ -x /usr/sbin/norvi-lldpd ]; then
+        /usr/sbin/norvi-lldpd >/dev/null 2>&1 9>&- &
+        reloaded="true"
+    fi
+    printf '{"ok":true,"action":"lldp-config-apply","reloaded":%s}\n' "$reloaded"
+}
+
+# ==============================================================================
+# 6. HEALTH, VERSION & REBOOT
+# ==============================================================================
+pid_alive_or_null() {
+    if [ -f "$1" ]; then
+        _p=$(cat "$1" 2>/dev/null)
+        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+            printf '%s' "$_p"
+            return 0
+        fi
+    fi
+    printf 'null'
+}
+
+cmd_health() {
+    fw_ver=$(read_one /etc/norvi/release)
+    [ -n "$fw_ver" ] || fw_ver="1.0.11.8"
+    up_raw=$(read_one /proc/uptime)
+    up_s="${up_raw%%.*}"
+    ubi_pair=$(get_active_ubi_slot)
+    ubi_slot="${ubi_pair%%|*}"
+    db_pid=$(pid_alive_or_null /var/run/norvi_db.pid)
+    lldp_pid=$(pid_alive_or_null /var/run/norvi-lldp/lldpd.pid)
+    watch_pid=$(pid_alive_or_null /var/run/norvi-vlan-ap/watch.pid)
+    guard="false"
+    if ebtables -L NORVI_VLAN_GUARD 2>/dev/null | grep -q "DROP" &&        ebtables -L INPUT 2>/dev/null | grep -q "NORVI_VLAN_GUARD" &&        ebtables -L FORWARD 2>/dev/null | grep -q "NORVI_VLAN_GUARD"; then
+        guard="true"
+    fi
+    in_guard="false"
+    if ebtables -L NORVI_VLAN_INPUT_GUARD 2>/dev/null | grep -q "DROP" &&        ebtables -L INPUT 2>/dev/null | grep -q "NORVI_VLAN_INPUT_GUARD" &&        ! ebtables -L FORWARD 2>/dev/null | grep -q "NORVI_VLAN_INPUT_GUARD"; then
+        in_guard="true"
+    fi
+    ipt_guard="false"
+    if iptables -L INPUT -n 2>/dev/null | grep -q "NORVI_VLAN_L3_IN" &&        iptables -L FORWARD -n 2>/dev/null | grep -q "NORVI_VLAN_L3_FWD"; then
+        ipt_guard="true"
+        if which ip6tables >/dev/null 2>&1; then
+            if ! ip6tables -L INPUT -n 2>/dev/null | grep -q "NORVI_VLAN_L3_IN" ||                ! ip6tables -L FORWARD -n 2>/dev/null | grep -q "NORVI_VLAN_L3_FWD"; then
+                ipt_guard="false"
+            fi
+        fi
+    fi
+    ipf_val=$(read_one "$PROC_SYS_DIR/net/ipv4/ip_forward")
+    ip6f_val="0"
+    if [ -r "$PROC_SYS_DIR/net/ipv6/conf/all/forwarding" ]; then
+        ip6f_val=$(read_one "$PROC_SYS_DIR/net/ipv6/conf/all/forwarding")
+    fi
+    l3_guard="false"
+    if [ "$ipf_val" = "0" ] && [ "$ip6f_val" = "0" ] && [ "$in_guard" = "true" ] && [ "$ipt_guard" = "true" ]; then
+        l3_guard="true"
+    fi
+
+    vlan_enabled="0"
+    if [ -f "$VLAN_CONF" ] && grep -qx 'ENABLED=1' "$VLAN_CONF" 2>/dev/null; then
+        vlan_enabled="1"
+    fi
+    data_avail_kb=$(df -k /data 2>/dev/null | awk 'NR==2 {print $4; exit}')
+    var_used_kb=$(du -sk /var/run/norvi-vlan-ap /var/run/norvi-lldp /var/run/norvi-ratelimit /var/run/norvi-ctl /tmp/norvi_boot.log 2>/dev/null | awk '{s+=$1} END {print s+0}')
+    has_nb="false"
+    if [ -s "$LLDP_JSON" ] && grep -q '"neighbor":{' "$LLDP_JSON" 2>/dev/null; then
+        has_nb="true"
+    fi
+    ok="true"
+    [ "$db_pid" = "null" ] && ok="false"
+    if [ "$vlan_enabled" = "1" ]; then
+        [ "$watch_pid" = "null" ] && ok="false"
+        [ "$guard" != "true" ] && ok="false"
+        [ "$l3_guard" != "true" ] && ok="false"
+    fi
+    printf '{"ok":%s,"schema_version":1,"firmware":"%s","active_ubi_slot":"%s","uptime_s":%s,"daemons":{"dropbear_pid":%s,"lldpd_pid":%s,"vlan_watch_pid":%s},"lldp_neighbor_present":%s,"ebtables_vlan_guard":%s,"ebtables_vlan_input_guard":%s,"iptables_vlan_l3_guard":%s,"l3_isolation_guard":%s,"ip_forward":%s,"ipv6_forwarding":%s,"storage":{"data_avail_kb":%s,"norvi_tmp_used_kb":%s},"rf_scan_nondisruptive":false,"rf_scan_note":"disabled: BCM6813 off-channel wl scan caused 23.3%% packet loss on active AP clients"}\n'         "$ok" "$(json_esc "$fw_ver")" "$(json_esc "$ubi_slot")" "$(num_or_null "$up_s")"         "$db_pid" "$lldp_pid" "$watch_pid" "$has_nb" "$guard" "$in_guard" "$ipt_guard" "$l3_guard"         "$(num_or_null "$ipf_val")" "$(num_or_null "$ip6f_val")"         "$(num_or_null "$data_avail_kb")" "$(num_or_null "$var_used_kb")"
+}
+
+cmd_version() {
+    fw_ver=$(read_one /etc/norvi/release)
+    [ -n "$fw_ver" ] || fw_ver="1.0.11.8"
+    stock_ver=$(read_one /etc/image_version)
+    lldp_ver=$(/usr/sbin/norvi-lldpd --version 2>/dev/null | awk '{print $2; exit}')
+    db_ver=$(/usr/sbin/dropbear -V 2>&1 | awk '{print $2; exit}')
+    printf '{"ok":true,"schema_version":1,"model":"RS700S","firmware":"%s","stock_image_version":"%s","norvi_lldpd":"%s","dropbear":"%s","capabilities":{"ssid_vlan":true,"multi_band":true,"max_ssids_per_radio":4,"wpa2":true,"wpa3_sae":true,"wpa23":true,"open":true,"owe":true,"ppsk":true,"wpa2_eap":true,"wpa3_eap":true,"ft_11r":true,"rrm_11k":true,"bss_tm_11v":true,"lan_port_vlan":true,"lldp":true,"led_control":true,"client_kick":true,"client_block":true,"client_steer":true,"single_ssid_mac_steer":true,"vap_rate_limit":true,"client_rate_limit":true,"rf_scan_nondisruptive":false}}\n' \
+        "$(json_esc "$fw_ver")" "$(json_esc "$stock_ver")" "$(json_esc "$lldp_ver")" "$(json_esc "$db_ver")"
+}
+
+cmd_reboot() {
+    printf '{"ok":true,"action":"reboot","delay_s":2}\n'
+    (sleep 2; sync; reboot) </dev/null >/dev/null 2>&1 &
+}
+
+case "$1" in
+    telemetry) cmd_telemetry ;;
+    led) cmd_led "$2" "$3" ;;
+    kick) cmd_kick "$2" ;;
+    block) cmd_block "$2" "$3" ;;
+    _block_locked) cmd_block_locked "$2" "$3" ;;
+    unblock) cmd_unblock "$2" ;;
+    _unblock_locked) cmd_unblock_locked "$2" ;;
+    blocklist) cmd_blocklist ;;
+    block-sync) cmd_block_sync ;;
+    _block_sync_locked) cmd_block_sync_locked ;;
+    steer) cmd_steer "$2" "$3" "$4" "$5" ;;
+    ratelimit|ratelimit-vap) cmd_ratelimit_vap "$2" "$3" "$4" "$5" ;;
+    _ratelimit_vap_locked) cmd_ratelimit_vap_locked "$2" "$3" "$4" "$5" ;;
+    ratelimit-clear|ratelimit-vap-clear) cmd_ratelimit_vap_clear "$2" ;;
+    _ratelimit_vap_clear_locked) cmd_ratelimit_vap_clear_locked "$2" ;;
+    ratelimit-client) cmd_ratelimit_client "$2" "$3" "$4" "$5" ;;
+    _ratelimit_client_locked) cmd_ratelimit_client_locked "$2" "$3" "$4" "$5" ;;
+    ratelimit-client-clear) cmd_ratelimit_client_clear "$2" ;;
+    _ratelimit_client_clear_locked) cmd_ratelimit_client_clear_locked "$2" ;;
+    ratelimit-list) cmd_ratelimit_list ;;
+    ratelimit-sync) cmd_ratelimit_sync ;;
+    _ratelimit_sync_locked) cmd_ratelimit_sync_locked ;;
+    ratelimit-reconcile) cmd_ratelimit_reconcile ;;
+    _ratelimit_reconcile_locked) cmd_ratelimit_reconcile_locked ;;
+    psk-set) cmd_psk_set "$2" ;;
+    _psk_set_locked) cmd_psk_set_locked "$2" "$3" ;;
+    psk-del) cmd_psk_del "$2" ;;
+    _psk_del_locked) cmd_psk_del_locked "$2" ;;
+    config-show) cmd_config_show ;;
+    config-validate) cmd_config_validate ;;
+    authkeys-sync) cmd_authkeys_sync ;;
+    config-apply) cmd_config_apply ;;
+    _config_apply_locked) cmd_config_apply_locked "$2" ;;
+    lldp-config-apply) cmd_lldp_config_apply ;;
+    _lldp_config_apply_locked) cmd_lldp_config_apply_locked "$2" ;;
+    health) cmd_health ;;
+    version) cmd_version ;;
+    reboot) cmd_reboot ;;
+    *)
+        printf '{"ok":false,"error":"Usage: norvi-ap-ctl {telemetry|led|kick|block|unblock|blocklist|block-sync|steer|ratelimit-vap|ratelimit-vap-clear|ratelimit-client|ratelimit-client-clear|ratelimit-list|ratelimit-sync|ratelimit-reconcile|psk-set|psk-del|config-validate|config-apply|lldp-config-apply|health|version|reboot}"}\n'
+        exit 1
+        ;;
+esac

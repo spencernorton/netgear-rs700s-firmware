@@ -1,0 +1,2832 @@
+#!/bin/sh
+# /usr/sbin/norvi-vlan-ap — Production Declarative 802.1Q VLAN + Multi-Band SSID-to-VLAN
+# + 802.11r/k/v + PPSK/OWE/802.1X + Per-LAN-Port VLAN + Self-Healing Watchdog
+# for NETGEAR Nighthawk RS700S (BCM6813 / AP mode, Norvi v1.0-omada).
+#
+# Config file: /data/norvi/vlan-ap.conf (mode 0600, persists across reboots/flashes).
+# If absent or ENABLED != 1, does nothing (100% stock AP-mode behavior).
+#
+# Supported directives in /data/norvi/vlan-ap.conf:
+#   ENABLED=0|1
+#   UPLINK_IF=eth0
+#   GUARD_8021Q=1
+#   WATCH_INTERVAL=15
+#   MGMT_VLAN=<2..4094>                    (opt-in; requires MGMT_VLAN_ALLOW=I_UNDERSTAND_LOCKOUT_RISK)
+#   MGMT_VLAN_STRICT=0|1                   (default 0 keeps untagged eth0 recovery on br0)
+#   VLAN|<vid>
+#   VAP|<radio:wl0|wl1|wl2>|<slot:1..3>|<vid>|<sec>|<isolate:0|1>|<hidden:0|1>|<ssid>|<psk_file>
+#       sec: wpa2 | wpa3 | wpa23 | open | owe | ppsk | wpa2-eap | wpa3-eap
+#   ROAM|<ifname|*>|<11k:0|1>|<11v:0|1>|<11r:0|1>|<md_4hex>|<ft_over_ds:0|1>|[nas_id]
+#   ROAM_PEER|<ifname|*>|<peer_bssid|ff:ff:ff:ff:ff:ff>|<peer_nas_id|*>|<key_file_or_32hex>
+#   RADIUS|<ifname|*>|<auth_ip>|<auth_port>|<auth_secret_file>|[acct_ip]|[acct_port]|[acct_secret_file]|[nas_id]
+#   LANPORT|<eth1.0..eth5.0>|<vid>
+#   STEER_POLICY=off|default-trusted|default-guest (single-SSID MAC-to-VLAN steering)
+#   STEER_VAP|<radio:wl0|wl1|wl2>|<slot:1..3>|<vid>|<sec>|<isolate:0|1>|<hidden:0|1>|<ssid>|<psk_file>
+#   GUEST_VAP|<radio:wl0|wl1|wl2>|<slot:1..3>|<vid>|<sec>|<isolate:1>|<hidden:0|1>|<ssid>|<psk_file>
+#   TRUSTED_MAC|<aa:bb:cc:dd:ee:ff>
+#   STEER_MAC|<aa:bb:cc:dd:ee:ff>|<vid>
+#   HAPD_EXTRA|<ifname|*>|<raw hostapd key=value>
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+CONF="${NORVI_VLAN_CONF:-/data/norvi/vlan-ap.conf}"
+DATA_DIR="${NORVI_DATA_DIR:-/data/norvi}"
+RUNDIR="${NORVI_VLAN_RUNDIR:-/var/run/norvi-vlan-ap}"
+RL_DIR="${NORVI_RL_DIR:-/var/run/norvi-ratelimit}"
+SYS_NET_DIR="${NORVI_SYS_NET_DIR:-/sys/class/net}"
+PROC_SYS_DIR="${NORVI_PROC_SYS_DIR:-/proc/sys}"
+HAPD_CTRL="/var/run/hostapd_norvi"
+WATCH_PIDFILE="$RUNDIR/watch.pid"
+LOGFILE="$RUNDIR/vlan-ap.log"
+LOCKFILE="$RUNDIR/vlan-ap.lock"
+FLOCK_BIN="${NORVI_FLOCK_BIN:-/usr/sbin/norvi-flock}"
+AP_CTL_BIN="${NORVI_AP_CTL_BIN:-/usr/sbin/norvi-ap-ctl}"
+
+# Defaults
+ENABLED=0
+UPLINK_IF="eth0"
+GUARD_8021Q=1
+WATCH_INTERVAL=15
+MGMT_VLAN=""
+MGMT_VLAN_ALLOW=""
+MGMT_VLAN_STRICT=0
+STEER_POLICY="off"
+
+json_esc() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+}
+
+log_msg() {
+    mkdir -p "$RUNDIR" 2>/dev/null || true
+    # Cap log size strictly (<12 KB) to protect the 420 KB /var tmpfs
+    if [ -f "$LOGFILE" ]; then
+        sz=$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)
+        if [ "$sz" -gt 12288 ]; then
+            tail -n 50 "$LOGFILE" > "$LOGFILE.tmp" 2>/dev/null && mv "$LOGFILE.tmp" "$LOGFILE"
+        fi
+    fi
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || echo 0)" "$*" >> "$LOGFILE"
+}
+
+run_locked() {
+    _rl_mode="$1"
+    shift
+    mkdir -p "$RUNDIR" 2>/dev/null || true
+    chmod 700 "$RUNDIR" 2>/dev/null || true
+    if [ ! -x "$FLOCK_BIN" ]; then
+        log_msg "ERR: kernel flock helper missing at $FLOCK_BIN"
+        return 1
+    fi
+    if [ "$_rl_mode" = "nowait" ]; then
+        "$FLOCK_BIN" -n "$LOCKFILE" -- /bin/sh "$0" "$@"
+        return $?
+    fi
+    "$FLOCK_BIN" -w 30 "$LOCKFILE" -- /bin/sh "$0" "$@"
+    _rl_rc=$?
+    if [ "$_rl_rc" -eq 75 ]; then
+        log_msg "WARN: lock busy after 30s, skipping"
+        return 1
+    fi
+    return "$_rl_rc"
+}
+
+get_master_bridge() {
+    _if="$1"
+    for _bd in /sys/class/net/br*; do
+        [ -e "$_bd/brif/$_if" ] && { basename "$_bd"; return 0; }
+    done
+    return 1
+}
+
+get_mgmt_ip() {
+    # Skip NETGEAR /32 aliases (br0:0, br0:1) and return primary br0 IPv4
+    ip -4 -o addr show dev br0 2>/dev/null | awk '$4 !~ /\/32$/ {split($4,a,"/"); print a[1]; exit}'
+}
+
+read_globals() {
+    _cfg="${1:-$CONF}"
+    ENABLED=0
+    UPLINK_IF="eth0"
+    GUARD_8021Q=1
+    WATCH_INTERVAL=15
+    MGMT_VLAN=""
+    MGMT_VLAN_ALLOW=""
+    MGMT_VLAN_STRICT=0
+    STEER_POLICY="off"
+    [ -f "$_cfg" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | tr -d '\r')
+        case "$line" in
+            ""|\#*) continue ;;
+            ENABLED=*) ENABLED="${line#ENABLED=}" ;;
+            UPLINK_IF=*) UPLINK_IF="${line#UPLINK_IF=}" ;;
+            GUARD_8021Q=*) GUARD_8021Q="${line#GUARD_8021Q=}" ;;
+            WATCH_INTERVAL=*) WATCH_INTERVAL="${line#WATCH_INTERVAL=}" ;;
+            MGMT_VLAN=*) MGMT_VLAN="${line#MGMT_VLAN=}" ;;
+            MGMT_VLAN_ALLOW=*) MGMT_VLAN_ALLOW="${line#MGMT_VLAN_ALLOW=}" ;;
+            MGMT_VLAN_STRICT=*) MGMT_VLAN_STRICT="${line#MGMT_VLAN_STRICT=}" ;;
+            STEER_POLICY=*) STEER_POLICY="${line#STEER_POLICY=}" ;;
+        esac
+    done < "$_cfg"
+    return 0
+}
+
+# Compute collision-free Broadcom silicon MBSS8 hardware-valid MAC for wl<r>.<slot>.
+# Hardware RX filter accepts (orig_b0 | 0x02):b1:b2:b3:b4:(bucket + 0..7) where
+# bucket = (orig_b5 & 0xF8). When two radios share a bucket (for example two radios sharing
+# the same 8-MAC alignment window), the first radio takes offsets 1..3
+# and the second takes offsets 4..6 (slots 1..3).
+compute_vap_mac() {
+    radio="$1"
+    slot="$2"
+
+    mac_r=$(cat "/sys/class/net/$radio/address" 2>/dev/null | tr 'A-F' 'a-f')
+    [ -n "$mac_r" ] || return 1
+
+    b0=$(echo "$mac_r" | cut -d: -f1)
+    mid=$(echo "$mac_r" | cut -d: -f2-5)
+    b5=$(echo "$mac_r" | cut -d: -f6)
+
+    b0_dec=$((0x$b0 | 2))
+    b5_dec=$((0x$b5))
+    bucket=$((b5_dec & 248))
+
+    peer_rank=0
+    for pr in wl0 wl1 wl2; do
+        [ "$pr" = "$radio" ] && break
+        pmac=$(cat "/sys/class/net/$pr/address" 2>/dev/null | tr 'A-F' 'a-f')
+        [ -n "$pmac" ] || continue
+        pmid=$(echo "$pmac" | cut -d: -f2-5)
+        pb5=$(echo "$pmac" | cut -d: -f6)
+        pbucket=$((0x$pb5 & 248))
+        if [ "$pmid" = "$mid" ] && [ "$pbucket" -eq "$bucket" ]; then
+            peer_rank=$((peer_rank + 1))
+        fi
+    done
+
+    if [ "$peer_rank" -eq 0 ]; then
+        offset="$slot"
+    else
+        offset=$((3 + slot))
+    fi
+    if [ "$offset" -gt 7 ]; then
+        offset=$((offset & 7))
+    fi
+
+    out_b5=$((bucket + offset))
+    printf '%02x:%s:%02x\n' "$b0_dec" "$mid" "$out_b5"
+}
+
+get_radio_primary_channel() {
+    wl -i "$1" status 2>/dev/null | awk '/Primary channel:/ {print $3; exit}'
+}
+
+get_radio_hw_mode() {
+    case "$1" in
+        wl0) echo "g" ;;
+        wl1|wl2) echo "a" ;;
+        *) echo "g" ;;
+    esac
+}
+
+is_valid_vid() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 2 ] && [ "$1" -le 4094 ]
+}
+
+is_valid_mac() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+norm_mac() {
+    printf '%s' "$1" | tr 'A-F-' 'a-f:'
+}
+
+# Pure-awk sort+dedup (RS700S BusyBox omits sort/uniq)
+sort_unique_file() {
+    awk '
+        NF { if (!seen[$0]++) a[++n] = $0 }
+        END {
+            for (i = 2; i <= n; i++) {
+                k = a[i]; j = i - 1
+                while (j >= 1 && a[j] > k) { a[j+1] = a[j]; j-- }
+                a[j+1] = k
+            }
+            for (i = 1; i <= n; i++) print a[i]
+        }
+    ' "$1" > "$2" 2>/dev/null || : > "$2"
+}
+
+ensure_ebtables_guard() {
+    if [ "$GUARD_8021Q" != "1" ]; then
+        remove_ebtables_guard
+        return 0
+    fi
+    # Zero-gap ping-pong rebuild: NEVER delete whichever chain is currently hooked in INPUT/FORWARD.
+    # If NORVI_VLAN_GUARD_NEW is actively hooked (e.g., recovering after a prior rename failure),
+    # stage into NORVI_VLAN_GUARD_ALT while _NEW remains active; otherwise stage into _NEW.
+    _in_rules=$(ebtables -L INPUT 2>/dev/null || true)
+    _fw_rules=$(ebtables -L FORWARD 2>/dev/null || true)
+    _new_active=0
+    case "${_in_rules} ${_fw_rules}" in
+        *NORVI_VLAN_GUARD_NEW*) _new_active=1 ;;
+    esac
+    if [ "$_new_active" -eq 1 ]; then
+        _tmp_ch="NORVI_VLAN_GUARD_ALT"
+        _old_extra="NORVI_VLAN_GUARD_NEW"
+    else
+        _tmp_ch="NORVI_VLAN_GUARD_NEW"
+        _old_extra="NORVI_VLAN_GUARD_ALT"
+    fi
+
+    # Clean only our UNHOOKED staging chain before populating it
+    while ebtables -D INPUT -j "$_tmp_ch" >/dev/null 2>&1; do :; done
+    while ebtables -D FORWARD -j "$_tmp_ch" >/dev/null 2>&1; do :; done
+    ebtables -F "$_tmp_ch" >/dev/null 2>&1 || true
+    ebtables -X "$_tmp_ch" >/dev/null 2>&1 || true
+
+    _eb_ok=0
+    ebtables -N "$_tmp_ch" -P RETURN 2>/dev/null || _eb_ok=1
+    ebtables -A "$_tmp_ch" -i "$UPLINK_IF" -p 802_1Q -j DROP 2>/dev/null || _eb_ok=1
+    # Block wireless clients from injecting raw 802.1Q VLAN tags on any radio/VAP
+    ebtables -A "$_tmp_ch" -i wl+ -p 802_1Q -j DROP 2>/dev/null || _eb_ok=1
+    # Symmetric cross-band/cross-VAP wireless isolation for every isolate=1 VAP
+    if [ -f "$CONF" ]; then
+        while IFS='|' read -r _ek _er _es _evid _esec _eiso _erest; do
+            _ek=$(printf '%s' "$_ek" | tr -d '\r')
+            case "$_ek" in
+                VAP|STEER_VAP|GUEST_VAP)
+                    if [ "$_eiso" = "1" ] && [ -n "$_er" ] && [ -n "$_es" ]; then
+                        ebtables -A "$_tmp_ch" -i "${_er}.${_es}" -o wl+ -j DROP 2>/dev/null || _eb_ok=1
+                        ebtables -A "$_tmp_ch" -i wl+ -o "${_er}.${_es}" -j DROP 2>/dev/null || _eb_ok=1
+                    fi
+                    ;;
+            esac
+        done < "$CONF"
+    fi
+    if [ "$_eb_ok" -ne 0 ]; then
+        ebtables -F "$_tmp_ch" >/dev/null 2>&1 || true
+        ebtables -X "$_tmp_ch" >/dev/null 2>&1 || true
+        log_msg "ERR: failed to populate staging chain $_tmp_ch; active guard untouched"
+        return 1
+    fi
+
+    # Hook staging chain at pos 1 in BOTH INPUT & FORWARD BEFORE removing any prior guard
+    if ! ebtables -I INPUT 1 -j "$_tmp_ch" 2>/dev/null ||        ! ebtables -I FORWARD 1 -j "$_tmp_ch" 2>/dev/null; then
+        while ebtables -D INPUT -j "$_tmp_ch" >/dev/null 2>&1; do :; done
+        while ebtables -D FORWARD -j "$_tmp_ch" >/dev/null 2>&1; do :; done
+        ebtables -F "$_tmp_ch" >/dev/null 2>&1 || true
+        ebtables -X "$_tmp_ch" >/dev/null 2>&1 || true
+        log_msg "ERR: failed to hook staging chain $_tmp_ch into INPUT/FORWARD"
+        return 1
+    fi
+
+    # Now safe to unhook & remove old canonical chain and any previous fallback chain
+    for _old_c in NORVI_VLAN_GUARD "$_old_extra"; do
+        while ebtables -D INPUT -j "$_old_c" >/dev/null 2>&1; do :; done
+        while ebtables -D FORWARD -j "$_old_c" >/dev/null 2>&1; do :; done
+        ebtables -F "$_old_c" >/dev/null 2>&1 || true
+        ebtables -X "$_old_c" >/dev/null 2>&1 || true
+    done
+
+    if ! ebtables -E "$_tmp_ch" NORVI_VLAN_GUARD 2>/dev/null; then
+        log_msg "ERR: ebtables rename $_tmp_ch -> NORVI_VLAN_GUARD failed (staging chain $_tmp_ch remains hooked)"
+        return 1
+    fi
+    return 0
+}
+
+remove_ebtables_guard() {
+    for _rc in NORVI_VLAN_GUARD NORVI_VLAN_GUARD_NEW NORVI_VLAN_GUARD_ALT; do
+        while ebtables -D INPUT -j "$_rc" >/dev/null 2>&1; do :; done
+        while ebtables -D FORWARD -j "$_rc" >/dev/null 2>&1; do :; done
+        ebtables -F "$_rc" >/dev/null 2>&1 || true
+        ebtables -X "$_rc" >/dev/null 2>&1 || true
+    done
+}
+
+# Print unique sorted non-management VLAN IDs (2..4094) declared in $CONF
+# Reads $CONF directly in a single awk process (no pipeline masking of read/parse errors).
+collect_managed_vids() {
+    _cmv_skip=""
+    if [ -n "$MGMT_VLAN" ] && [ "$MGMT_VLAN_ALLOW" = "I_UNDERSTAND_LOCKOUT_RISK" ]; then
+        _cmv_skip="$MGMT_VLAN"
+    fi
+    [ -e "$CONF" ] || return 0
+    [ -r "$CONF" ] || return 1
+    awk -F'|' -v skip="$_cmv_skip" '
+        {
+            gsub(/\015/, "")
+            k = $1; v = ""
+            if (k == "VLAN") v = $2
+            else if (k == "VAP" || k == "STEER_VAP" || k == "GUEST_VAP") v = $4
+            else if (k == "LANPORT") v = $3
+            if (v ~ /^[0-9]+$/ && (v+0) >= 2 && (v+0) <= 4094 && v != skip) {
+                if (!seen[v]++) a[++n] = v
+            }
+        }
+        END {
+            for (i = 2; i <= n; i++) {
+                key = a[i]; j = i - 1
+                while (j >= 1 && (a[j]+0) > (key+0)) { a[j+1] = a[j]; j-- }
+                a[j+1] = key
+            }
+            for (i = 1; i <= n; i++) print a[i]
+        }
+    ' "$CONF"
+}
+
+# Zero-gap ping-pong L2 local-delivery guard hooked ONLY to ebtables INPUT (NEVER FORWARD!).
+# Drops frames arriving on guest/IoT VLAN VAPs, tagged uplinks, and VLAN LAN ports destined
+# for the AP local stack while leaving bridged L2 FORWARD traffic untouched.
+ensure_vlan_input_guard() {
+    _in_rules=$(ebtables -L INPUT 2>/dev/null || true)
+    _in_new_active=0
+    case "$_in_rules" in
+        *NORVI_VLAN_INPUT_GUARD_NEW*) _in_new_active=1 ;;
+    esac
+    if [ "$_in_new_active" -eq 1 ]; then
+        _in_tmp="NORVI_VLAN_INPUT_GUARD_ALT"
+        _in_old_extra="NORVI_VLAN_INPUT_GUARD_NEW"
+    else
+        _in_tmp="NORVI_VLAN_INPUT_GUARD_NEW"
+        _in_old_extra="NORVI_VLAN_INPUT_GUARD_ALT"
+    fi
+
+    while ebtables -D INPUT -j "$_in_tmp" >/dev/null 2>&1; do :; done
+    ebtables -F "$_in_tmp" >/dev/null 2>&1 || true
+    ebtables -X "$_in_tmp" >/dev/null 2>&1 || true
+
+    _in_ok=0
+    _in_cnt=0
+    ebtables -N "$_in_tmp" -P RETURN 2>/dev/null || _in_ok=1
+    # Permit L2-only Wi-Fi control-plane EtherTypes on wireless VAPs (wl+) so hostapd EAPOL
+    # 4-way handshake (0x888e), Broadcom driver events (0x886c), and 802.11r RRB (0x890d) work
+    # while still dropping 100% of IPv4/IPv6/ARP/other frames on VAPs, eth0.<vid>, and LANPORTs.
+    ebtables -A "$_in_tmp" -i wl+ -p 0x888e -j RETURN 2>/dev/null || _in_ok=1
+    ebtables -A "$_in_tmp" -i wl+ -p 0x886c -j RETURN 2>/dev/null || _in_ok=1
+    ebtables -A "$_in_tmp" -i wl+ -p 0x890d -j RETURN 2>/dev/null || _in_ok=1
+    if [ -f "$CONF" ]; then
+        while IFS='|' read -r _ik _ir _is _ivid _irest; do
+            _ik=$(printf '%s' "$_ik" | tr -d '\r')
+            case "$_ik" in
+                VAP|STEER_VAP|GUEST_VAP)
+                    if [ -n "$_ir" ] && [ -n "$_is" ]; then
+                        ebtables -A "$_in_tmp" -i "${_ir}.${_is}" -j DROP 2>/dev/null || _in_ok=1
+                        _in_cnt=$((_in_cnt + 1))
+                    fi
+                    ;;
+                LANPORT)
+                    if [ -n "$_ir" ]; then
+                        ebtables -A "$_in_tmp" -i "$_ir" -j DROP 2>/dev/null || _in_ok=1
+                        _in_cnt=$((_in_cnt + 1))
+                    fi
+                    ;;
+            esac
+        done < "$CONF"
+        if _in_vids=$(collect_managed_vids); then
+            for _iv in $_in_vids; do
+                ebtables -A "$_in_tmp" -i "${UPLINK_IF}.${_iv}" -j DROP 2>/dev/null || _in_ok=1
+                _in_cnt=$((_in_cnt + 1))
+            done
+        else
+            _in_ok=1
+        fi
+    fi
+    if [ "$_in_ok" -ne 0 ]; then
+        ebtables -F "$_in_tmp" >/dev/null 2>&1 || true
+        ebtables -X "$_in_tmp" >/dev/null 2>&1 || true
+        log_msg "ERR: failed to populate staging chain $_in_tmp; active input guard untouched"
+        return 1
+    fi
+    if [ "$_in_cnt" -eq 0 ]; then
+        ebtables -F "$_in_tmp" >/dev/null 2>&1 || true
+        ebtables -X "$_in_tmp" >/dev/null 2>&1 || true
+        remove_vlan_input_guard
+        return 0
+    fi
+
+    if ! ebtables -I INPUT 1 -j "$_in_tmp" 2>/dev/null; then
+        while ebtables -D INPUT -j "$_in_tmp" >/dev/null 2>&1; do :; done
+        ebtables -F "$_in_tmp" >/dev/null 2>&1 || true
+        ebtables -X "$_in_tmp" >/dev/null 2>&1 || true
+        log_msg "ERR: failed to hook staging chain $_in_tmp into INPUT"
+        return 1
+    fi
+
+    for _old_ic in NORVI_VLAN_INPUT_GUARD "$_in_old_extra"; do
+        while ebtables -D INPUT -j "$_old_ic" >/dev/null 2>&1; do :; done
+        ebtables -F "$_old_ic" >/dev/null 2>&1 || true
+        ebtables -X "$_old_ic" >/dev/null 2>&1 || true
+    done
+
+    if ! ebtables -E "$_in_tmp" NORVI_VLAN_INPUT_GUARD 2>/dev/null; then
+        log_msg "ERR: ebtables rename $_in_tmp -> NORVI_VLAN_INPUT_GUARD failed (staging chain $_in_tmp remains hooked)"
+        return 1
+    fi
+    return 0
+}
+
+remove_vlan_input_guard() {
+    for _ric in NORVI_VLAN_INPUT_GUARD NORVI_VLAN_INPUT_GUARD_NEW NORVI_VLAN_INPUT_GUARD_ALT; do
+        while ebtables -D INPUT -j "$_ric" >/dev/null 2>&1; do :; done
+        while ebtables -D FORWARD -j "$_ric" >/dev/null 2>&1; do :; done
+        ebtables -F "$_ric" >/dev/null 2>&1 || true
+        ebtables -X "$_ric" >/dev/null 2>&1 || true
+    done
+}
+
+# Zero-gap ping-pong L3 chain rebuild for iptables / ip6tables.
+# Under bridge-nf-call-iptables=1, same-bridge L2 bridging hits FORWARD with -i brX -o brX,
+# so NORVI_VLAN_L3_FWD explicitly RETURNs (-i brX -o brX) before DROPping cross-bridge flows.
+sync_ip_l3_table() {
+    _ipt="$1"
+    _vids="$2"
+    _in_ch="NORVI_VLAN_L3_IN"
+    _fw_ch="NORVI_VLAN_L3_FWD"
+
+    # Populate & swap INPUT guard
+    _cur_in=$("$_ipt" -S INPUT 2>/dev/null || "$_ipt" -L INPUT -n 2>/dev/null || true)
+    case "$_cur_in" in
+        *"${_in_ch}_NEW"*) _itmp="${_in_ch}_ALT"; _iold="${_in_ch}_NEW" ;;
+        *) _itmp="${_in_ch}_NEW"; _iold="${_in_ch}_ALT" ;;
+    esac
+    while "$_ipt" -D INPUT -j "$_itmp" >/dev/null 2>&1; do :; done
+    "$_ipt" -F "$_itmp" >/dev/null 2>&1 || true
+    "$_ipt" -X "$_itmp" >/dev/null 2>&1 || true
+
+    _iok=0
+    "$_ipt" -N "$_itmp" 2>/dev/null || _iok=1
+    for _vid in $_vids; do
+        "$_ipt" -A "$_itmp" -i "br${_vid}" -j DROP 2>/dev/null || _iok=1
+    done
+    if [ "$_iok" -ne 0 ]; then
+        "$_ipt" -F "$_itmp" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_itmp" >/dev/null 2>&1 || true
+        log_msg "ERR: $_ipt failed to populate $_itmp"
+        return 1
+    fi
+    if ! "$_ipt" -I INPUT 1 -j "$_itmp" 2>/dev/null; then
+        while "$_ipt" -D INPUT -j "$_itmp" >/dev/null 2>&1; do :; done
+        "$_ipt" -F "$_itmp" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_itmp" >/dev/null 2>&1 || true
+        log_msg "ERR: $_ipt failed to hook $_itmp into INPUT"
+        return 1
+    fi
+    for _oc in "$_in_ch" "$_iold"; do
+        while "$_ipt" -D INPUT -j "$_oc" >/dev/null 2>&1; do :; done
+        "$_ipt" -F "$_oc" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_oc" >/dev/null 2>&1 || true
+    done
+    if ! "$_ipt" -E "$_itmp" "$_in_ch" 2>/dev/null; then
+        log_msg "ERR: $_ipt rename $_itmp -> $_in_ch failed"
+        return 1
+    fi
+
+    # Populate & swap FORWARD guard (allow same-bridge L2 bridging, drop cross-bridge L3)
+    _cur_fw=$("$_ipt" -S FORWARD 2>/dev/null || "$_ipt" -L FORWARD -n 2>/dev/null || true)
+    case "$_cur_fw" in
+        *"${_fw_ch}_NEW"*) _ftmp="${_fw_ch}_ALT"; _fold="${_fw_ch}_NEW" ;;
+        *) _ftmp="${_fw_ch}_NEW"; _fold="${_fw_ch}_ALT" ;;
+    esac
+    while "$_ipt" -D FORWARD -j "$_ftmp" >/dev/null 2>&1; do :; done
+    "$_ipt" -F "$_ftmp" >/dev/null 2>&1 || true
+    "$_ipt" -X "$_ftmp" >/dev/null 2>&1 || true
+
+    _fok=0
+    "$_ipt" -N "$_ftmp" 2>/dev/null || _fok=1
+    for _vid in $_vids; do
+        "$_ipt" -A "$_ftmp" -i "br${_vid}" -o "br${_vid}" -j RETURN 2>/dev/null || _fok=1
+        "$_ipt" -A "$_ftmp" -i "br${_vid}" -j DROP 2>/dev/null || _fok=1
+        "$_ipt" -A "$_ftmp" -o "br${_vid}" -j DROP 2>/dev/null || _fok=1
+    done
+    if [ "$_fok" -ne 0 ]; then
+        "$_ipt" -F "$_ftmp" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_ftmp" >/dev/null 2>&1 || true
+        log_msg "ERR: $_ipt failed to populate $_ftmp"
+        return 1
+    fi
+    if ! "$_ipt" -I FORWARD 1 -j "$_ftmp" 2>/dev/null; then
+        while "$_ipt" -D FORWARD -j "$_ftmp" >/dev/null 2>&1; do :; done
+        "$_ipt" -F "$_ftmp" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_ftmp" >/dev/null 2>&1 || true
+        log_msg "ERR: $_ipt failed to hook $_ftmp into FORWARD"
+        return 1
+    fi
+    for _oc in "$_fw_ch" "$_fold"; do
+        while "$_ipt" -D FORWARD -j "$_oc" >/dev/null 2>&1; do :; done
+        "$_ipt" -F "$_oc" >/dev/null 2>&1 || true
+        "$_ipt" -X "$_oc" >/dev/null 2>&1 || true
+    done
+    if ! "$_ipt" -E "$_ftmp" "$_fw_ch" 2>/dev/null; then
+        log_msg "ERR: $_ipt rename $_ftmp -> $_fw_ch failed"
+        return 1
+    fi
+    return 0
+}
+
+remove_l3_isolation() {
+    for _ipt in iptables ip6tables; do
+        which "$_ipt" >/dev/null 2>&1 || continue
+        for _rc in NORVI_VLAN_L3_IN NORVI_VLAN_L3_IN_NEW NORVI_VLAN_L3_IN_ALT; do
+            while "$_ipt" -D INPUT -j "$_rc" >/dev/null 2>&1; do :; done
+            "$_ipt" -F "$_rc" >/dev/null 2>&1 || true
+            "$_ipt" -X "$_rc" >/dev/null 2>&1 || true
+        done
+        for _rc in NORVI_VLAN_L3_FWD NORVI_VLAN_L3_FWD_NEW NORVI_VLAN_L3_FWD_ALT; do
+            while "$_ipt" -D FORWARD -j "$_rc" >/dev/null 2>&1; do :; done
+            "$_ipt" -F "$_rc" >/dev/null 2>&1 || true
+            "$_ipt" -X "$_rc" >/dev/null 2>&1 || true
+        done
+    done
+    rm -f "$RUNDIR/l3_guard.hash"
+}
+
+ensure_l3_isolation() {
+    # 1. Disable L3 forwarding & enforce strict ARP behavior (fail closed if forwarding cannot be disabled)
+    _l3_changed=0
+    if [ "$(cat "$PROC_SYS_DIR/net/ipv4/ip_forward" 2>/dev/null || true)" != "0" ]; then
+        sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true
+        _l3_changed=1
+    fi
+    if [ "$(cat "$PROC_SYS_DIR/net/ipv4/ip_forward" 2>/dev/null || true)" != "0" ]; then
+        log_msg "ERR: failed to disable net.ipv4.ip_forward"
+        return 1
+    fi
+    if [ -e "$PROC_SYS_DIR/net/ipv6/conf/all/forwarding" ]; then
+        if [ "$(cat "$PROC_SYS_DIR/net/ipv6/conf/all/forwarding" 2>/dev/null || true)" != "0" ]; then
+            sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1 || true
+            _l3_changed=1
+        fi
+        if [ "$(cat "$PROC_SYS_DIR/net/ipv6/conf/all/forwarding" 2>/dev/null || true)" != "0" ]; then
+            log_msg "ERR: failed to disable net.ipv6.conf.all.forwarding"
+            return 1
+        fi
+    fi
+    sysctl -w net.ipv4.conf.all.arp_ignore=2 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.all.arp_announce=2 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.br0.arp_ignore=2 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.br0.arp_announce=2 >/dev/null 2>&1 || true
+
+    if ! _vids=$(collect_managed_vids); then
+        log_msg "ERR: failed to collect managed VLAN IDs; retaining existing L3 isolation guards fail-closed"
+        return 1
+    fi
+    if [ -z "$_vids" ]; then
+        remove_l3_isolation
+        return 0
+    fi
+
+    _want_l3=$(printf '%s
+' "$_vids" | sha256sum 2>/dev/null | awk '{print $1}')
+    _have_l3=$(cat "$RUNDIR/l3_guard.hash" 2>/dev/null || true)
+    _need_ipt=0
+    if [ "$_want_l3" != "$_have_l3" ] ||        ! iptables -L INPUT -n 2>/dev/null | grep -q "NORVI_VLAN_L3_IN" ||        ! iptables -L FORWARD -n 2>/dev/null | grep -q "NORVI_VLAN_L3_FWD"; then
+        _need_ipt=1
+    fi
+    if [ "$_need_ipt" -eq 0 ] && which ip6tables >/dev/null 2>&1; then
+        if ! ip6tables -L INPUT -n 2>/dev/null | grep -q "NORVI_VLAN_L3_IN" ||            ! ip6tables -L FORWARD -n 2>/dev/null | grep -q "NORVI_VLAN_L3_FWD"; then
+            _need_ipt=1
+        fi
+    fi
+
+    if [ "$_need_ipt" -eq 1 ]; then
+        sync_ip_l3_table iptables "$_vids" || return 1
+        if which ip6tables >/dev/null 2>&1; then
+            sync_ip_l3_table ip6tables "$_vids" || return 1
+        fi
+        echo "$_want_l3" > "$RUNDIR/l3_guard.hash"
+        _l3_changed=1
+        log_msg "enforced L3 VLAN isolation guard (ip_forward=0, iptables/ip6tables, vids=$(printf '%s' "$_vids" | tr '
+' ','))"
+    fi
+
+    if [ "$_l3_changed" -eq 1 ]; then
+        fc flush >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+ensure_mgmt_vlan() {
+    # Guard-railed opt-in Management VLAN: NEVER touches br0 without explicit confirmation.
+    if [ -z "$MGMT_VLAN" ] || [ "$MGMT_VLAN" = "1" ] || [ "$MGMT_VLAN" = "0" ]; then
+        if [ -f "$RUNDIR/managed_mgmt_vlan" ]; then
+            old_mv=$(cat "$RUNDIR/managed_mgmt_vlan" 2>/dev/null)
+            if [ -n "$old_mv" ]; then
+                brctl addif br0 "$UPLINK_IF" 2>/dev/null || true
+                brctl delif br0 "${UPLINK_IF}.${old_mv}" 2>/dev/null || true
+                ip link set "${UPLINK_IF}.${old_mv}" down 2>/dev/null || true
+                ip link del "${UPLINK_IF}.${old_mv}" 2>/dev/null || true
+                rm -f "$RUNDIR/managed_mgmt_vlan"
+                log_msg "removed opt-in management VLAN $old_mv (restored untagged $UPLINK_IF on br0)"
+            fi
+        fi
+        return 0
+    fi
+    if [ "$MGMT_VLAN_ALLOW" != "I_UNDERSTAND_LOCKOUT_RISK" ]; then
+        log_msg "WARN: ignoring MGMT_VLAN=$MGMT_VLAN without MGMT_VLAN_ALLOW=I_UNDERSTAND_LOCKOUT_RISK"
+        return 0
+    fi
+    if ! is_valid_vid "$MGMT_VLAN"; then
+        log_msg "ERR: invalid MGMT_VLAN=$MGMT_VLAN"
+        return 1
+    fi
+    mvdev="${UPLINK_IF}.${MGMT_VLAN}"
+    if [ ! -d "/sys/class/net/$mvdev" ]; then
+        ip link add link "$UPLINK_IF" name "$mvdev" type vlan id "$MGMT_VLAN" 2>/dev/null || return 1
+    fi
+    ip link set "$mvdev" up 2>/dev/null || true
+    if [ ! -d "/sys/class/net/br0/brif/$mvdev" ]; then
+        brctl addif br0 "$mvdev" 2>/dev/null || true
+    fi
+    if [ "$MGMT_VLAN_STRICT" = "1" ] && [ -d "/sys/class/net/br0/brif/$UPLINK_IF" ]; then
+        brctl delif br0 "$UPLINK_IF" 2>/dev/null || true
+        log_msg "WARN: MGMT_VLAN_STRICT=1 detached untagged $UPLINK_IF from br0 (tagged $mvdev active)"
+    fi
+    echo "$MGMT_VLAN" > "$RUNDIR/managed_mgmt_vlan"
+}
+
+ensure_vlan_bridge() {
+    vid="$1"
+    is_valid_vid "$vid" || {
+        log_msg "ERR: invalid VLAN ID '$vid'"
+        return 1
+    }
+    vdev="${UPLINK_IF}.${vid}"
+    br="br${vid}"
+
+    if [ ! -d "/sys/class/net/$vdev" ]; then
+        ip link add link "$UPLINK_IF" name "$vdev" type vlan id "$vid" 2>/dev/null || {
+            log_msg "ERR: failed to create $vdev"
+            return 1
+        }
+        log_msg "created VLAN subif $vdev"
+    fi
+    ip link set "$vdev" up 2>/dev/null || true
+
+    if [ ! -d "/sys/class/net/$br" ]; then
+        brctl addbr "$br" 2>/dev/null || {
+            log_msg "ERR: failed to create bridge $br"
+            return 1
+        }
+        log_msg "created bridge $br"
+    fi
+    # Zero L3 presence on guest/IoT VLAN bridges (no IPv4, no IPv6 link-local/SLAAC, strict ARP)
+    sysctl -w "net.ipv6.conf.${br}.disable_ipv6=1" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv6.conf.${vdev}.disable_ipv6=1" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.conf.${br}.arp_ignore=2" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.conf.${br}.arp_announce=2" >/dev/null 2>&1 || true
+
+    if [ ! -d "/sys/class/net/$br/brif/$vdev" ]; then
+        brctl addif "$br" "$vdev" 2>/dev/null || true
+    fi
+    # Assign distinct locally-administered MAC on br<vid> so it never aliases br0/eth0 MAC
+    _eth_b5=$(cat "$SYS_NET_DIR/$UPLINK_IF/address" 2>/dev/null | cut -d: -f6 | tr 'A-F' 'a-f')
+    case "$_eth_b5" in
+        [0-9a-f][0-9a-f])
+            _vid_hi=$(((vid >> 8) & 255))
+            _vid_lo=$((vid & 255))
+            _br_mac=$(printf '02:6e:76:%s:%02x:%02x' "$_eth_b5" "$_vid_hi" "$_vid_lo")
+            _cur_brmac=$(cat "$SYS_NET_DIR/$br/address" 2>/dev/null | tr 'A-F' 'a-f')
+            if [ "$_cur_brmac" != "$_br_mac" ]; then
+                ip link set dev "$br" address "$_br_mac" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    brctl stp "$br" off 2>/dev/null || true
+    brctl setfd "$br" 0 2>/dev/null || true
+    if [ -x /bin/bcmmcastctl ]; then
+        /bin/bcmmcastctl mode -i "$br" -p 1 -m 0 >/dev/null 2>&1 || true
+        /bin/bcmmcastctl mode -i "$br" -p 2 -m 0 >/dev/null 2>&1 || true
+    fi
+    ip link set "$br" up 2>/dev/null || true
+    grep -qx "$vid" "$RUNDIR/managed_vlans.new" 2>/dev/null || echo "$vid" >> "$RUNDIR/managed_vlans.new"
+    return 0
+}
+
+ensure_lanport_vlan() {
+    port_if="$1"
+    vid="$2"
+    case "$port_if" in
+        eth1.0|eth2.0|eth3.0|eth4.0|eth5.0) ;;
+        *)
+            log_msg "ERR: refusing invalid LANPORT '$port_if' (only eth1.0..eth5.0 allowed)"
+            return 1
+            ;;
+    esac
+    [ -d "/sys/class/net/$port_if" ] || {
+        log_msg "WARN: LANPORT $port_if does not exist"
+        return 1
+    }
+    ensure_vlan_bridge "$vid" || return 1
+    br="br${vid}"
+    cur_master=$(get_master_bridge "$port_if" || true)
+    if [ "$cur_master" != "$br" ]; then
+        [ -n "$cur_master" ] && brctl delif "$cur_master" "$port_if" 2>/dev/null || true
+        brctl addif "$br" "$port_if" 2>/dev/null || true
+        _phy_if="${port_if%%.*}"
+        if [ -x /bin/ethctl ]; then
+            /bin/ethctl "$_phy_if" phy-power down >/dev/null 2>&1 || true
+            sleep 2
+            /bin/ethctl "$_phy_if" phy-power up >/dev/null 2>&1 || true
+        else
+            ip link set "$port_if" down 2>/dev/null || true
+            sleep 1
+            ip link set "$port_if" up 2>/dev/null || true
+        fi
+        log_msg "moved LAN port $port_if from ${cur_master:-none} to $br (VID $vid)"
+    fi
+    echo "${port_if}|${vid}" >> "$RUNDIR/managed_ports.new"
+}
+
+read_secret_or_literal() {
+    val="$1"
+    if [ -f "$val" ]; then
+        head -n 1 "$val" | tr -d '\r\n'
+    else
+        printf '%s' "$val" | tr -d '\r\n'
+    fi
+}
+
+write_hapd_conf() {
+    iface="$1"
+    radio="$2"
+    vid="$3"
+    sec="$4"
+    isolate="$5"
+    hidden="$6"
+    ssid="$7"
+    psk_file="$8"
+    ch="$9"
+    out_path="${10}"
+    steer_mode="${11:-0}"
+
+    hw=$(get_radio_hw_mode "$radio")
+    br="br${vid}"
+    psk=""
+    case "$sec" in
+        wpa2|wpa3|wpa23)
+            if [ -f "$psk_file" ]; then
+                psk=$(head -n 1 "$psk_file" | tr -d '\r\n')
+            fi
+            if [ -z "$psk" ]; then
+                log_msg "ERR: missing or empty PSK file $psk_file for $iface"
+                return 1
+            fi
+            ;;
+        ppsk)
+            if [ ! -f "$psk_file" ] || [ ! -s "$psk_file" ]; then
+                log_msg "ERR: missing or empty wpa_psk_file $psk_file for $iface"
+                return 1
+            fi
+            ;;
+    esac
+
+    # Lookup ROAM directive matching iface or '*'
+    r_11k="0"; r_11v="0"; r_11r="0"; r_md=""; r_ftds="1"; r_nas=""
+    while IFS='|' read -r kind target k11 v11 r11 md ftds nas _rest; do
+        [ "$kind" = "ROAM" ] || continue
+        if [ "$target" = "$iface" ] || [ "$target" = "*" ]; then
+            [ -n "$k11" ] && r_11k="$k11"
+            [ -n "$v11" ] && r_11v="$v11"
+            [ -n "$r11" ] && r_11r="$r11"
+            [ -n "$md" ] && r_md="$md"
+            [ -n "$ftds" ] && r_ftds="$ftds"
+            [ -n "$nas" ] && r_nas="$nas"
+        fi
+    done < "$CONF"
+
+    # Lookup RADIUS directive matching iface or '*'
+    rad_ip=""; rad_port=""; rad_secf=""; rad_aip=""; rad_aport=""; rad_asecf=""; rad_nas=""
+    while IFS='|' read -r kind target aip aport asecf cip cport csecf rnas _rest; do
+        [ "$kind" = "RADIUS" ] || continue
+        if [ "$target" = "$iface" ] || [ "$target" = "*" ]; then
+            rad_ip="$aip"; rad_port="${aport:-1812}"; rad_secf="$asecf"
+            rad_aip="$cip"; rad_aport="${cport:-1813}"; rad_asecf="$csecf"
+            [ -n "$rnas" ] && rad_nas="$rnas"
+        fi
+    done < "$CONF"
+
+    if [ "$sec" = "wpa2-eap" ] || [ "$sec" = "wpa3-eap" ]; then
+        rad_secret=$(read_secret_or_literal "$rad_secf")
+        if [ -z "$rad_ip" ] || [ -z "$rad_secret" ]; then
+            log_msg "ERR: missing RADIUS auth_ip or secret for $iface ($sec)"
+            return 1
+        fi
+    fi
+
+    # Build key_mgmt string with optional 802.11r FT augmentation
+    key_mgmt=""
+    case "$sec" in
+        wpa2|ppsk)
+            key_mgmt="WPA-PSK"
+            [ "$r_11r" = "1" ] && key_mgmt="WPA-PSK FT-PSK"
+            ;;
+        wpa3)
+            key_mgmt="SAE"
+            [ "$r_11r" = "1" ] && key_mgmt="SAE FT-SAE"
+            ;;
+        wpa23)
+            key_mgmt="WPA-PSK SAE"
+            [ "$r_11r" = "1" ] && key_mgmt="WPA-PSK FT-PSK SAE FT-SAE"
+            ;;
+        owe)
+            key_mgmt="OWE"
+            ;;
+        wpa2-eap)
+            key_mgmt="WPA-EAP"
+            [ "$r_11r" = "1" ] && key_mgmt="WPA-EAP FT-EAP"
+            ;;
+        wpa3-eap)
+            key_mgmt="WPA-EAP-SHA256"
+            [ "$r_11r" = "1" ] && key_mgmt="WPA-EAP-SHA256 FT-EAP"
+            ;;
+        open)
+            key_mgmt=""
+            ;;
+        *)
+            log_msg "ERR: unsupported sec=$sec for $iface"
+            return 1
+            ;;
+    esac
+
+    own_ip=$(get_mgmt_ip)
+    [ -z "$own_ip" ] && own_ip="127.0.0.1"
+    mac_id=$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d ':' | tr 'A-F' 'a-f')
+    eff_nas="${rad_nas:-${r_nas:-rs700s-${mac_id:-ap}-${iface}}}"
+
+    umask 077
+    {
+        echo "driver=nl80211"
+        echo "interface=${iface}"
+        echo "bridge=${br}"
+        echo "ctrl_interface=${HAPD_CTRL}"
+        echo "hw_mode=${hw}"
+        echo "channel=${ch}"
+        echo "country_code=US"
+        echo "ieee80211d=1"
+        echo "ieee80211h=1"
+        echo "beacon_int=100"
+        echo "dtim_period=1"
+        echo "ssid=${ssid}"
+        echo "auth_algs=1"
+        echo "ignore_broadcast_ssid=${hidden}"
+        echo "ap_isolate=${isolate}"
+        echo "wmm_enabled=1"
+        echo "ieee80211be=1"
+
+        case "$sec" in
+            wpa2)
+                echo "wpa=2"
+                echo "wpa_key_mgmt=${key_mgmt}"
+                echo "wpa_pairwise=CCMP"
+                echo "rsn_pairwise=CCMP"
+                echo "ieee80211w=1"
+                echo "group_mgmt_cipher=AES-128-CMAC"
+                echo "wpa_passphrase=${psk}"
+                ;;
+            ppsk)
+                echo "wpa=2"
+                echo "wpa_key_mgmt=${key_mgmt}"
+                echo "wpa_pairwise=CCMP"
+                echo "rsn_pairwise=CCMP"
+                echo "ieee80211w=1"
+                echo "group_mgmt_cipher=AES-128-CMAC"
+                echo "wpa_psk_file=${psk_file}"
+                ;;
+            wpa3)
+                echo "wpa=2"
+                echo "wpa_key_mgmt=${key_mgmt}"
+                echo "wpa_pairwise=CCMP"
+                echo "rsn_pairwise=CCMP"
+                echo "sae_require_mfp=1"
+                echo "sae_anti_clogging_threshold=5"
+                echo "sae_sync=5"
+                echo "sae_groups=19 20 21"
+                echo "sae_pwe=1"
+                echo "ieee80211w=2"
+                echo "sae_password=${psk}"
+                ;;
+            wpa23)
+                echo "wpa=2"
+                echo "wpa_key_mgmt=${key_mgmt}"
+                echo "wpa_pairwise=CCMP"
+                echo "rsn_pairwise=CCMP"
+                echo "sae_require_mfp=1"
+                echo "sae_anti_clogging_threshold=5"
+                echo "sae_sync=5"
+                echo "sae_groups=19 20 21"
+                echo "sae_pwe=0"
+                echo "ieee80211w=1"
+                echo "group_mgmt_cipher=AES-128-CMAC"
+                echo "wpa_passphrase=${psk}"
+                echo "sae_password=${psk}"
+                ;;
+            owe)
+                echo "wpa=2"
+                echo "wpa_key_mgmt=OWE"
+                echo "rsn_pairwise=CCMP"
+                echo "ieee80211w=2"
+                echo "owe_groups=19 20 21"
+                ;;
+            wpa2-eap|wpa3-eap)
+                echo "ieee8021x=1"
+                echo "wpa=2"
+                echo "wpa_key_mgmt=${key_mgmt}"
+                echo "rsn_pairwise=CCMP"
+                if [ "$sec" = "wpa3-eap" ]; then
+                    echo "ieee80211w=2"
+                else
+                    echo "ieee80211w=1"
+                fi
+                echo "group_mgmt_cipher=AES-128-CMAC"
+                echo "own_ip_addr=${own_ip}"
+                echo "nas_identifier=${eff_nas}"
+                echo "auth_server_addr=${rad_ip}"
+                echo "auth_server_port=${rad_port}"
+                echo "auth_server_shared_secret=${rad_secret}"
+                if [ -n "$rad_aip" ]; then
+                    rad_asecret=$(read_secret_or_literal "$rad_asecf")
+                    [ -z "$rad_asecret" ] && rad_asecret="$rad_secret"
+                    echo "acct_server_addr=${rad_aip}"
+                    echo "acct_server_port=${rad_aport}"
+                    echo "acct_server_shared_secret=${rad_asecret}"
+                fi
+                ;;
+            open)
+                ;;
+        esac
+
+        # First-class 802.11k / 802.11v / 802.11r directives
+        if [ "$r_11k" = "1" ]; then
+            echo "rrm_neighbor_report=1"
+            echo "rrm_beacon_report=1"
+        fi
+        if [ "$r_11v" = "1" ]; then
+            echo "bss_transition=1"
+        fi
+        if [ "$r_11r" = "1" ] && [ "$sec" != "open" ] && [ "$sec" != "owe" ]; then
+            echo "mobility_domain=${r_md:-a1b2}"
+            echo "ft_over_ds=${r_ftds:-1}"
+            echo "reassociation_deadline=1000"
+            if [ "$sec" != "wpa2-eap" ] && [ "$sec" != "wpa3-eap" ]; then
+                echo "nas_identifier=${eff_nas}"
+            fi
+            if [ "$sec" = "wpa2" ] || [ "$sec" = "wpa23" ] || [ "$sec" = "ppsk" ]; then
+                echo "ft_psk_generate_local=1"
+            fi
+            while IFS='|' read -r kind target pbssid pnas pkey _rest; do
+                [ "$kind" = "ROAM_PEER" ] || continue
+                if [ "$target" = "$iface" ] || [ "$target" = "*" ]; then
+                    khex=$(read_secret_or_literal "$pkey")
+                    [ -n "$pbssid" ] && [ -n "$pnas" ] && [ -n "$khex" ] || continue
+                    echo "r0kh=${pbssid} ${pnas} ${khex}"
+                    if [ "$pbssid" = "ff:ff:ff:ff:ff:ff" ] || [ "$pnas" = "*" ]; then
+                        echo "r1kh=00:00:00:00:00:00 00:00:00:00:00:00 ${khex}"
+                    else
+                        echo "r1kh=${pbssid} ${pbssid} ${khex}"
+                    fi
+                fi
+            done < "$CONF"
+        fi
+
+        # Single-SSID MAC-steered VLAN VAPs: mode 1 = strict allowlist, mode 2 = guest catch-all denylist
+        if [ "$steer_mode" = "1" ]; then
+            echo "macaddr_acl=1"
+            echo "accept_mac_file=${RUNDIR}/steer_vid${vid}.mac"
+        elif [ "$steer_mode" = "2" ]; then
+            echo "macaddr_acl=0"
+            echo "deny_mac_file=${RUNDIR}/steer_guest_deny.mac"
+        fi
+
+        # Append allowlisted HAPD_EXTRA|<ifname|*>|<directive> lines
+        while IFS='|' read -r kind target directive; do
+            if [ "$kind" = "HAPD_EXTRA" ] && [ -n "$directive" ]; then
+                if [ "$target" = "$iface" ] || [ "$target" = "*" ]; then
+                    printf '%s\n' "$directive"
+                fi
+            fi
+        done < "$CONF"
+    } > "${out_path}.tmp"
+    mv "${out_path}.tmp" "$out_path"
+    chmod 600 "$out_path"
+    return 0
+}
+
+stop_hapd_only() {
+    iface="$1"
+    pidf="$RUNDIR/${iface}.pid"
+    if [ -f "$pidf" ]; then
+        hpid=$(cat "$pidf" 2>/dev/null)
+        if [ -n "$hpid" ] && kill -0 "$hpid" 2>/dev/null; then
+            kill "$hpid" 2>/dev/null || true
+            w=0
+            while [ "$w" -lt 4 ] && kill -0 "$hpid" 2>/dev/null; do
+                sleep 1
+                w=$((w + 1))
+            done
+            kill -9 "$hpid" 2>/dev/null || true
+        fi
+        rm -f "$pidf"
+    fi
+    rm -f "$HAPD_CTRL/$iface" 2>/dev/null || true
+}
+
+stop_vap() {
+    iface="$1"
+    stop_hapd_only "$iface"
+    rm -f "$RUNDIR/${iface}.conf" "$RUNDIR/${iface}.conf.new" "$RUNDIR/${iface}.out" "$RUNDIR/${iface}.meta" "$RUNDIR/${iface}.hash" "$RUNDIR/steer_vap_${iface}.hash" "$RUNDIR/steer_vap_hapd_${iface}.hash" "$RUNDIR/steer_guest_${iface}.hash" "$RUNDIR/steer_guest_hapd_${iface}.hash"
+    mbr=$(get_master_bridge "$iface" || true)
+    [ -n "$mbr" ] && brctl delif "$mbr" "$iface" 2>/dev/null || true
+    if [ -d "/sys/class/net/$iface" ]; then
+        wl -i "$iface" interface_remove >/dev/null 2>&1 || iw dev "$iface" del >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_vap() {
+    radio="$1"
+    slot="$2"
+    vid="$3"
+    sec="$4"
+    isolate="$5"
+    hidden="$6"
+    ssid="$7"
+    psk_file="$8"
+    steer_mode="${9:-0}"
+
+    iface="${radio}.${slot}"
+    br="br${vid}"
+
+    if [ ! -d "/sys/class/net/$radio" ]; then
+        log_msg "WAIT: parent radio $radio not present yet"
+        return 1
+    fi
+    ch=$(get_radio_primary_channel "$radio")
+    if [ -z "$ch" ]; then
+        log_msg "WAIT: parent radio $radio has no primary channel yet"
+        return 1
+    fi
+
+    # 6 GHz mandates WPA3-SAE / OWE / WPA3-EAP
+    if [ "$radio" = "wl2" ]; then
+        case "$sec" in
+            wpa2|wpa23) sec="wpa3" ;;
+            open)
+                log_msg "ERR: 6 GHz ($iface) forbids open Wi-Fi; use wpa3 or owe"
+                return 1
+                ;;
+        esac
+    fi
+
+    ensure_vlan_bridge "$vid" || return 1
+    mac=$(compute_vap_mac "$radio" "$slot") || {
+        log_msg "ERR: failed to compute MBSS8 MAC for $iface"
+        return 1
+    }
+
+    pidf="$RUNDIR/${iface}.pid"
+    hashf="$RUNDIR/${iface}.hash"
+    metaf="$RUNDIR/${iface}.meta"
+    newconf="$RUNDIR/${iface}.conf.new"
+
+    write_hapd_conf "$iface" "$radio" "$vid" "$sec" "$isolate" "$hidden" "$ssid" "$psk_file" "$ch" "$newconf" "$steer_mode" || return 1
+    want_hash=$(sha256sum "$newconf" 2>/dev/null | awk '{print $1}')
+
+    need_netdev=0
+    need_hapd=0
+
+    if [ ! -d "/sys/class/net/$iface" ]; then
+        need_netdev=1
+        need_hapd=1
+    else
+        cur_mac=$(cat "/sys/class/net/$iface/address" 2>/dev/null | tr 'A-F' 'a-f')
+        if [ "$cur_mac" != "$mac" ]; then
+            need_netdev=1
+            need_hapd=1
+        fi
+    fi
+
+    if [ "$need_hapd" -eq 0 ]; then
+        if [ ! -f "$pidf" ] || ! kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null; then
+            need_hapd=1
+        elif [ ! -f "$hashf" ] || [ "$(cat "$hashf" 2>/dev/null)" != "$want_hash" ]; then
+            need_hapd=1
+        elif ! hostapd_cli -p "$HAPD_CTRL" -i "$iface" status 2>/dev/null | grep -q "state=ENABLED"; then
+            need_hapd=1
+        fi
+    fi
+
+    if [ "$need_netdev" -eq 1 ]; then
+        log_msg "creating netdev $iface (mac=$mac vid=$vid ch=$ch sec=$sec ssid=$ssid)"
+        stop_hapd_only "$iface"
+        if [ -d "/sys/class/net/$iface" ]; then
+            mbr=$(get_master_bridge "$iface" || true)
+            [ -n "$mbr" ] && brctl delif "$mbr" "$iface" 2>/dev/null || true
+            wl -i "$iface" interface_remove >/dev/null 2>&1 || true
+            # Critical BCM6813 driver settle window so recreation succeeds on 1st cycle
+            sleep 1
+        fi
+        # Omit -f <slot> per proven BCM6813 MBSS8 rule
+        if ! wl -i "$radio" interface_create ap -m "$mac" -b "$mac" >/dev/null 2>&1; then
+            sleep 1
+            wl -i "$radio" interface_create ap -m "$mac" -b "$mac" >/dev/null 2>&1 || {
+                log_msg "ERR: wl interface_create failed for $iface ($mac)"
+                rm -f "$newconf"
+                return 1
+            }
+        fi
+        if [ ! -d "/sys/class/net/$iface" ]; then
+            log_msg "ERR: $iface netdev missing after interface_create"
+            rm -f "$newconf"
+            return 1
+        fi
+    fi
+
+    start_hapd_wait() {
+        mkdir -p "$HAPD_CTRL"
+        chmod 700 "$HAPD_CTRL"
+        sysctl -w "net.ipv6.conf.${iface}.disable_ipv6=1" >/dev/null 2>&1 || true
+        oldbr=$(get_master_bridge "$iface" || true)
+        if [ -n "$oldbr" ] && [ "$oldbr" != "$br" ]; then
+            brctl delif "$oldbr" "$iface" 2>/dev/null || true
+        fi
+        [ -d "/sys/class/net/$br/brif/$iface" ] || brctl addif "$br" "$iface" 2>/dev/null || true
+
+        hostapd -B -P "$pidf" "$RUNDIR/${iface}.conf" >"$RUNDIR/${iface}.out" 2>&1 9>&-
+        hrc=$?
+        enabled=0
+        w=0
+        while [ "$w" -lt 4 ]; do
+            sleep 1
+            if [ -f "$pidf" ] && kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null && \
+               hostapd_cli -p "$HAPD_CTRL" -i "$iface" status 2>/dev/null | grep -q "state=ENABLED"; then
+                enabled=1
+                break
+            fi
+            w=$((w + 1))
+        done
+        [ "$hrc" -eq 0 ] && [ "$enabled" -eq 1 ]
+    }
+
+    if [ "$need_hapd" -eq 1 ]; then
+        mv "$newconf" "$RUNDIR/${iface}.conf"
+        chmod 600 "$RUNDIR/${iface}.conf"
+        if [ "$need_netdev" -eq 0 ]; then
+            log_msg "restarting hostapd on existing netdev $iface (1-cycle fast heal, vid=$vid ch=$ch sec=$sec)"
+            stop_hapd_only "$iface"
+            # Reset Broadcom nl80211 BSS state before reusing netdev after hostapd crash
+            ip link set "$iface" down 2>/dev/null || true
+            wl -i "$iface" bss down 2>/dev/null || true
+            sleep 1
+        fi
+        if ! start_hapd_wait; then
+            if [ "$need_netdev" -eq 0 ]; then
+                log_msg "WARN: fast-heal failed on $iface; recreating netdev in same cycle"
+                stop_hapd_only "$iface"
+                mbr=$(get_master_bridge "$iface" || true)
+                [ -n "$mbr" ] && brctl delif "$mbr" "$iface" 2>/dev/null || true
+                wl -i "$iface" interface_remove >/dev/null 2>&1 || true
+                sleep 1
+                wl -i "$radio" interface_create ap -m "$mac" -b "$mac" >/dev/null 2>&1 || true
+                if [ ! -d "/sys/class/net/$iface" ] || ! start_hapd_wait; then
+                    log_msg "ERR: hostapd failed for $iface even after netdev recreate"
+                    return 1
+                fi
+            else
+                log_msg "ERR: hostapd failed for $iface"
+                return 1
+            fi
+        fi
+        echo "$want_hash" > "$hashf"
+        rm -f "$RUNDIR/steer_vap_${iface}.hash" "$RUNDIR/steer_vap_hapd_${iface}.hash" "$RUNDIR/steer_guest_${iface}.hash" "$RUNDIR/steer_guest_hapd_${iface}.hash"
+        echo "${mac}|${vid}|${sec}|${isolate}|${hidden}|${ssid}|${ch}" > "$metaf"
+        log_msg "OK: $iface UP on $br (VID $vid, BSSID $mac, ch $ch, sec $sec)"
+
+        # Reconcile active/persistent rate limits onto newly created/restarted VAP (never clobbering runtime rules)
+        if [ -x "$AP_CTL_BIN" ] && { [ -s "$RL_DIR/rules.db" ] || [ -s "$DATA_DIR/ratelimits.conf" ]; }; then
+            "$AP_CTL_BIN" ratelimit-reconcile >/dev/null 2>&1 || true
+        fi
+    else
+        rm -f "$newconf"
+    fi
+
+    # Always enforce bridge membership + STP off + zero IPv6 on VAP
+    sysctl -w "net.ipv6.conf.${iface}.disable_ipv6=1" >/dev/null 2>&1 || true
+    if [ ! -d "/sys/class/net/$br/brif/$iface" ]; then
+        oldbr=$(get_master_bridge "$iface" || true)
+        [ -n "$oldbr" ] && [ "$oldbr" != "$br" ] && brctl delif "$oldbr" "$iface" 2>/dev/null || true
+        brctl addif "$br" "$iface" 2>/dev/null || true
+    fi
+    brctl stp "$br" off 2>/dev/null || true
+    brctl setfd "$br" 0 2>/dev/null || true
+    if [ "$isolate" = "1" ]; then
+        if [ ! -e "/sys/class/net/${iface}/brport/isolated" ] ||            ! echo 1 > "/sys/class/net/${iface}/brport/isolated" 2>/dev/null ||            [ "$(cat "/sys/class/net/${iface}/brport/isolated" 2>/dev/null)" != "1" ]; then
+            log_msg "ERR: failed to verify brport/isolated=1 on isolated VAP $iface; holding VAP down"
+            stop_hapd_only "$iface"
+            ip link set "$iface" down 2>/dev/null || true
+            return 1
+        fi
+    elif [ -w "/sys/class/net/${iface}/brport/isolated" ]; then
+        echo 0 > "/sys/class/net/${iface}/brport/isolated" 2>/dev/null || true
+    fi
+
+    echo "${iface}|${vid}" >> "$RUNDIR/managed_vaps.new"
+    if [ "$steer_mode" = "1" ]; then
+        echo "${iface}|${vid}" >> "$RUNDIR/steered_vaps.new"
+    elif [ "$steer_mode" = "2" ]; then
+        echo "${iface}|${vid}" >> "$RUNDIR/guest_vaps.new"
+    fi
+    return 0
+}
+
+wl_apply_maclist() {
+    _if="$1"
+    _file="$2"
+    wl -i "$_if" mac none >/dev/null 2>&1 || return 1
+    if [ ! -s "$_file" ]; then
+        _raw_empty=$(wl -i "$_if" mac 2>/dev/null) || return 1
+        _got_empty=$(printf '%s\n' "$_raw_empty" | awk 'NF {c++} END {print c+0}')
+        [ "${_got_empty:-1}" -eq 0 ]
+        return $?
+    fi
+    _chunk=""
+    _n=0
+    while IFS= read -r _m || [ -n "$_m" ]; do
+        [ -n "$_m" ] || continue
+        _chunk="${_chunk} ${_m}"
+        _n=$((_n + 1))
+        if [ "$_n" -ge 16 ]; then
+            # shellcheck disable=SC2086
+            wl -i "$_if" mac $_chunk >/dev/null 2>&1 || return 1
+            _chunk=""
+            _n=0
+        fi
+    done < "$_file"
+    if [ -n "$_chunk" ]; then
+        # shellcheck disable=SC2086
+        wl -i "$_if" mac $_chunk >/dev/null 2>&1 || return 1
+    fi
+    _raw_got=$(wl -i "$_if" mac 2>/dev/null) || return 1
+    _want_sha=$(awk '
+        NF { m = tolower($1); if (!seen[m]++) a[++n] = m }
+        END {
+            for (i = 2; i <= n; i++) {
+                k = a[i]; j = i - 1
+                while (j >= 1 && a[j] > k) { a[j+1] = a[j]; j-- }
+                a[j+1] = k
+            }
+            for (i = 1; i <= n; i++) print a[i]
+        }
+    ' "$_file" 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}')
+    _got_sha=$(printf '%s\n' "$_raw_got" | awk '
+        NF {
+            if (NF == 2 && tolower($1) == "mac") { m = tolower($2) }
+            else if (NF == 1) { m = tolower($1) }
+            else { bad = 1; next }
+            if (m !~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+                bad = 1; next
+            }
+            if (!seen[m]++) a[++n] = m
+        }
+        END {
+            if (bad) { print "INVALID"; exit }
+            for (i = 2; i <= n; i++) {
+                k = a[i]; j = i - 1
+                while (j >= 1 && a[j] > k) { a[j+1] = a[j]; j-- }
+                a[j+1] = k
+            }
+            for (i = 1; i <= n; i++) print a[i]
+        }
+    ' | sha256sum 2>/dev/null | awk '{print $1}')
+    [ -n "$_want_sha" ] && [ "$_want_sha" = "$_got_sha" ]
+}
+
+wl_set_mode_verified() {
+    _if="$1"
+    _wmm="$2"
+    _wpf="$3"
+    wl -i "$_if" macmode "$_wmm" >/dev/null 2>&1 || return 1
+    wl -i "$_if" probresp_mac_filter "$_wpf" >/dev/null 2>&1 || return 1
+    wl -i "$_if" authresp_mac_filter "$_wpf" >/dev/null 2>&1 || return 1
+    _rmm=$(wl -i "$_if" macmode 2>/dev/null | tr -d ' \r\n') || return 1
+    _rpr=$(wl -i "$_if" probresp_mac_filter 2>/dev/null | tr -d ' \r\n') || return 1
+    _rau=$(wl -i "$_if" authresp_mac_filter 2>/dev/null | tr -d ' \r\n') || return 1
+    [ "$_rmm" = "$_wmm" ] && [ "$_rpr" = "$_wpf" ] && [ "$_rau" = "$_wpf" ]
+}
+
+wl_fail_closed() {
+    _if="$1"
+    # Switch to strict allowlist mode FIRST before clearing list so an empty denylist is never exposed
+    if wl_set_mode_verified "$_if" 2 1 && wl -i "$_if" mac none >/dev/null 2>&1; then
+        _raw_fc=$(wl -i "$_if" mac 2>/dev/null) && [ -z "$(printf '%s' "$_raw_fc" | tr -d ' \t\r\n')" ] && return 0
+    fi
+    # Unverifiable wireless security boundary: disable BSS (wired eth0 management remains unaffected)
+    mkdir -p "$RUNDIR" 2>/dev/null || true
+    _fc_prev=$(wl -i "$_if" bss 2>/dev/null | tr -d ' \r\n')
+    [ "$_fc_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_if}" 2>/dev/null || true
+    wl -i "$_if" bss down >/dev/null 2>&1 || true
+    ip link set "$_if" down >/dev/null 2>&1 || true
+    log_msg "ERR: could not verify fail-closed MAC filter on $_if; forced BSS down"
+    return 1
+}
+
+wl_restore_fail_closed_bss() {
+    _rif="$1"
+    [ -f "$RUNDIR/fail_closed_${_rif}" ] || return 0
+    _rad_raw=$(wl -i "$_rif" radio 2>/dev/null) || {
+        log_msg "WARN: wl radio query failed on $_rif; retaining fail_closed marker and leaving BSS down"
+        return 1
+    }
+    _rad_state=$(printf '%s' "$_rad_raw" | tr -d ' \t\r\n')
+    case "$_rad_state" in
+        0x0000|0)
+            ;;
+        0x[0-9a-fA-F]*)
+            case "${_rad_state#0x}" in
+                ""|*[!0-9a-fA-F]*)
+                    log_msg "WARN: unexpected wl radio output '$_rad_state' on $_rif; retaining fail_closed marker"
+                    return 1
+                    ;;
+            esac
+            rm -f "$RUNDIR/fail_closed_${_rif}"
+            log_msg "clearing fail_closed marker on administratively disabled radio $_rif (radio=$_rad_state)"
+            return 0
+            ;;
+        *)
+            log_msg "WARN: unrecognized wl radio output '$_rad_state' on $_rif; retaining fail_closed marker"
+            return 1
+            ;;
+    esac
+    ip link set "$_rif" up 2>/dev/null || true
+    wl -i "$_rif" bss up >/dev/null 2>&1 || true
+    if [ "$(wl -i "$_rif" bss 2>/dev/null | tr -d ' \r\n')" = "up" ]; then
+        rm -f "$RUNDIR/fail_closed_${_rif}"
+        log_msg "restored fail-closed BSS $_rif up after verified MAC filter"
+        return 0
+    fi
+    log_msg "WARN: fail-closed BSS $_rif did not report up after restore; will retry"
+    return 1
+}
+
+prepare_steer_mac_files() {
+    rm -f "$RUNDIR"/steer_vid*.mac.new "$RUNDIR/steer_primary_deny.mac.new" \
+          "$RUNDIR/steer_trusted.mac.new" "$RUNDIR/steer_guest_deny.mac.new" \
+          "$RUNDIR/steer_vids.new"
+    : > "$RUNDIR/steer_primary_deny.mac.new"
+    : > "$RUNDIR/steer_trusted.mac.new"
+    : > "$RUNDIR/steer_guest_deny.mac.new"
+    : > "$RUNDIR/steer_vids.new"
+
+    # Pre-create empty allowlists for every STEER_VAP VID so hostapd always finds its accept_mac_file
+    while IFS='|' read -r kind _r _s vid _rest; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        [ "$kind" = "STEER_VAP" ] || continue
+        vid=$(printf '%s' "$vid" | tr -d '\r')
+        is_valid_vid "$vid" || continue
+        grep -qx "$vid" "$RUNDIR/steer_vids.new" 2>/dev/null || echo "$vid" >> "$RUNDIR/steer_vids.new"
+        : > "$RUNDIR/steer_vid${vid}.mac.new"
+    done < "$CONF"
+
+    # Populate TRUSTED_MAC|<mac> and STEER_MAC|<mac>|<vid>
+    while IFS='|' read -r kind raw_mac vid _rest; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        case "$kind" in
+            TRUSTED_MAC)
+                mac=$(norm_mac "$(printf '%s' "$raw_mac" | tr -d '\r')")
+                is_valid_mac "$mac" || continue
+                echo "$mac" >> "$RUNDIR/steer_trusted.mac.new"
+                echo "$mac" >> "$RUNDIR/steer_guest_deny.mac.new"
+                ;;
+            STEER_MAC)
+                mac=$(norm_mac "$(printf '%s' "$raw_mac" | tr -d '\r')")
+                vid=$(printf '%s' "$vid" | tr -d '\r')
+                is_valid_mac "$mac" || continue
+                is_valid_vid "$vid" || continue
+                grep -qx "$vid" "$RUNDIR/steer_vids.new" 2>/dev/null || echo "$vid" >> "$RUNDIR/steer_vids.new"
+                echo "$mac" >> "$RUNDIR/steer_vid${vid}.mac.new"
+                echo "$mac" >> "$RUNDIR/steer_primary_deny.mac.new"
+                echo "$mac" >> "$RUNDIR/steer_guest_deny.mac.new"
+                ;;
+        esac
+    done < "$CONF"
+
+    # Sort/dedup per-VID STEER_VAP allowlists and track changes
+    while IFS= read -r vid || [ -n "$vid" ]; do
+        [ -n "$vid" ] || continue
+        sort_unique_file "$RUNDIR/steer_vid${vid}.mac.new" "$RUNDIR/steer_vid${vid}.mac.sorted"
+        rm -f "$RUNDIR/steer_vid${vid}.mac.new"
+        old_h=$(sha256sum "$RUNDIR/steer_vid${vid}.mac" 2>/dev/null | awk '{print $1}')
+        new_h=$(sha256sum "$RUNDIR/steer_vid${vid}.mac.sorted" 2>/dev/null | awk '{print $1}')
+        mv "$RUNDIR/steer_vid${vid}.mac.sorted" "$RUNDIR/steer_vid${vid}.mac"
+        chmod 600 "$RUNDIR/steer_vid${vid}.mac"
+        if [ "$old_h" != "$new_h" ]; then
+            echo "$new_h" > "$RUNDIR/steer_vid${vid}.changed"
+        else
+            rm -f "$RUNDIR/steer_vid${vid}.changed"
+        fi
+    done < "$RUNDIR/steer_vids.new"
+
+    sort_unique_file "$RUNDIR/steer_primary_deny.mac.new" "$RUNDIR/steer_primary_deny.mac.sorted"
+    rm -f "$RUNDIR/steer_primary_deny.mac.new"
+    mv "$RUNDIR/steer_primary_deny.mac.sorted" "$RUNDIR/steer_primary_deny.mac"
+    chmod 600 "$RUNDIR/steer_primary_deny.mac"
+
+    sort_unique_file "$RUNDIR/steer_trusted.mac.new" "$RUNDIR/steer_trusted.mac.sorted"
+    rm -f "$RUNDIR/steer_trusted.mac.new"
+    mv "$RUNDIR/steer_trusted.mac.sorted" "$RUNDIR/steer_trusted.mac"
+    chmod 600 "$RUNDIR/steer_trusted.mac"
+
+    sort_unique_file "$RUNDIR/steer_guest_deny.mac.new" "$RUNDIR/steer_guest_deny.mac.sorted"
+    rm -f "$RUNDIR/steer_guest_deny.mac.new"
+    old_gh=$(sha256sum "$RUNDIR/steer_guest_deny.mac" 2>/dev/null | awk '{print $1}')
+    new_gh=$(sha256sum "$RUNDIR/steer_guest_deny.mac.sorted" 2>/dev/null | awk '{print $1}')
+    mv "$RUNDIR/steer_guest_deny.mac.sorted" "$RUNDIR/steer_guest_deny.mac"
+    chmod 600 "$RUNDIR/steer_guest_deny.mac"
+    if [ "$old_gh" != "$new_gh" ]; then
+        echo "$new_gh" > "$RUNDIR/steer_guest_deny.changed"
+    else
+        rm -f "$RUNDIR/steer_guest_deny.changed"
+    fi
+
+    # Broadcom silicon per-BSS wl mac cap = 64. Prioritize ALL TRUSTED_MAC entries first
+    # so Trusted devices never even receive Probe Responses from GUEST_VAP, then fill
+    # remaining hw slots with STEER_MAC entries. hostapd deny_mac_file enforces ALL MACs!
+    awk 'NF && !seen[$0]++ { print; if (++n >= 64) exit }' \
+        "$RUNDIR/steer_trusted.mac" "$RUNDIR/steer_primary_deny.mac" \
+        > "$RUNDIR/steer_guest_hw_deny.mac" 2>/dev/null || : > "$RUNDIR/steer_guest_hw_deny.mac"
+    chmod 600 "$RUNDIR/steer_guest_hw_deny.mac"
+
+    rm -f "$RUNDIR/steer_vids.new"
+}
+
+reset_primary_steer_filters() {
+    for _r in wl0 wl1 wl2; do
+        [ -d "$SYS_NET_DIR/$_r" ] || continue
+        _mm=$(wl -i "$_r" macmode 2>/dev/null | tr -d ' \r\n')
+        _pr=$(wl -i "$_r" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+        _au=$(wl -i "$_r" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+        if [ "$_mm" != "0" ] || [ "$_pr" != "0" ] || [ "$_au" != "0" ]; then
+            wl -i "$_r" mac none >/dev/null 2>&1 || true
+            wl -i "$_r" macmode 0 >/dev/null 2>&1 || true
+            wl -i "$_r" probresp_mac_filter 0 >/dev/null 2>&1 || true
+            wl -i "$_r" authresp_mac_filter 0 >/dev/null 2>&1 || true
+            log_msg "cleared primary MAC-steer filter on $_r"
+        fi
+        if [ "$(wl -i "$_r" macmode 2>/dev/null | tr -d ' \r\n')" = "0" ] && \
+           [ "$(wl -i "$_r" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')" = "0" ] && \
+           [ "$(wl -i "$_r" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')" = "0" ]; then
+            wl_restore_fail_closed_bss "$_r" || true
+        fi
+        rm -f "$RUNDIR/steer_pri_${_r}.hash" "$RUNDIR/steer_pri_${_r}.lkg" "$RUNDIR/steer_pri_${_r}.lkg_mode"
+    done
+}
+
+verify_hapd_acl() {
+    _vif="$1"
+    _vcmd="$2"
+    _vfile="$3"
+    [ -r "$_vfile" ] || return 1
+    _raw_acl=$(hostapd_cli -p "$HAPD_CTRL" -i "$_vif" "$_vcmd" SHOW 2>/dev/null) || return 1
+    case "$_raw_acl" in
+        FAIL*|UNKNOWN*|*"Failed to connect"*) return 1 ;;
+    esac
+    _want_sha=$(sha256sum "$_vfile" 2>/dev/null | awk '{print $1}')
+    _got_sha=$(printf '%s\n' "$_raw_acl" | awk '
+        NF {
+            m = tolower($1)
+            if (m !~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+                bad = 1; next
+            }
+            if (!seen[m]++) a[++n] = m
+        }
+        END {
+            if (bad) { print "INVALID"; exit }
+            for (i = 2; i <= n; i++) {
+                k = a[i]; j = i - 1
+                while (j >= 1 && a[j] > k) { a[j+1] = a[j]; j-- }
+                a[j+1] = k
+            }
+            for (i = 1; i <= n; i++) print a[i]
+        }
+    ' | sha256sum 2>/dev/null | awk '{print $1}')
+    [ -n "$_want_sha" ] && [ "$_want_sha" = "$_got_sha" ]
+}
+
+sync_steer_filters() {
+    _ssf_rc=0
+    # 1. Enforce allowlist on every STEER_VAP (exact hostapd accept_acl SHOW proof + gated hw fallback)
+    if [ -s "$RUNDIR/steered_vaps.new" ]; then
+        while IFS='|' read -r _iface _vid; do
+            [ -n "$_iface" ] && [ -d "/sys/class/net/$_iface" ] || continue
+            _mfile="$RUNDIR/steer_vid${_vid}.mac"
+            _cnt=$(wc -l < "$_mfile" 2>/dev/null | tr -d ' ')
+            [ -n "$_cnt" ] || _cnt=0
+            _want_h=$(sha256sum "$_mfile" 2>/dev/null | awk '{print $1}')
+
+            # 1a. Software ACL (hostapd accept_mac_file — unlimited MACs, proven via accept_acl SHOW)
+            _hapd_ok=0
+            _have_hapd_h=$(cat "$RUNDIR/steer_vap_hapd_${_iface}.hash" 2>/dev/null || true)
+            if [ "$_want_h" = "$_have_hapd_h" ] && verify_hapd_acl "$_iface" accept_acl "$_mfile"; then
+                _hapd_ok=1
+            else
+                _hp=$(cat "$RUNDIR/${_iface}.pid" 2>/dev/null || true)
+                if [ -n "$_hp" ] && kill -0 "$_hp" 2>/dev/null; then
+                    _hup_ok=0
+                    if kill -HUP "$_hp" 2>/dev/null; then
+                        sleep 1
+                        _hup_ok=1
+                    fi
+                    if [ "$_hup_ok" -eq 1 ] && kill -0 "$_hp" 2>/dev/null &&
+                       hostapd_cli -p "$HAPD_CTRL" -i "$_iface" status 2>/dev/null | grep -q "state=ENABLED" &&
+                       verify_hapd_acl "$_iface" accept_acl "$_mfile"; then
+                        echo "$_want_h" > "$RUNDIR/steer_vap_hapd_${_iface}.hash"
+                        _hapd_ok=1
+                        log_msg "verified hostapd accept_acl on $_iface (VID $_vid, $_cnt MACs)"
+                    else
+                        rm -f "$RUNDIR/steer_vap_hapd_${_iface}.hash"
+                        log_msg "ERR: hostapd accept_acl verification failed on $_iface (VID $_vid); will retry"
+                    fi
+                else
+                    rm -f "$RUNDIR/steer_vap_hapd_${_iface}.hash"
+                    log_msg "ERR: hostapd pid missing on $_iface (VID $_vid); will retry"
+                fi
+            fi
+
+            # 1b. Hardware silicon MAC filter (unconditional fail-closed if >64 MACs & hostapd unverified!)
+            _have_h=$(cat "$RUNDIR/steer_vap_${_iface}.hash" 2>/dev/null || true)
+            _mm=$(wl -i "$_iface" macmode 2>/dev/null | tr -d ' \r\n')
+            _pr=$(wl -i "$_iface" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+            _au=$(wl -i "$_iface" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+            _want_mm=2; _want_pf=1
+            if [ "$_cnt" -gt 64 ]; then
+                _want_mm=0; _want_pf=0
+            fi
+            if [ "$_cnt" -gt 64 ] && [ "$_hapd_ok" -ne 1 ]; then
+                wl_fail_closed "$_iface"
+                rm -f "$RUNDIR/steer_vap_${_iface}.hash"
+                log_msg "ERR: holding fail-closed hw allowlist on $_iface until hostapd >64 ACL verifies"
+            elif [ "$_want_h" != "$_have_h" ] || [ "$_mm" != "$_want_mm" ] || [ "$_pr" != "$_want_pf" ] || [ "$_au" != "$_want_pf" ] || [ -f "$RUNDIR/fail_closed_${_iface}" ]; then
+                _sv_ok=0
+                if [ "$_cnt" -le 64 ]; then
+                    if wl_set_mode_verified "$_iface" 2 1 && wl_apply_maclist "$_iface" "$_mfile" && wl_set_mode_verified "$_iface" 2 1; then
+                        _sv_ok=1
+                    fi
+                else
+                    if wl -i "$_iface" mac none >/dev/null 2>&1 && wl_set_mode_verified "$_iface" 0 0; then
+                        _sv_ok=1
+                    fi
+                fi
+                if [ "$_sv_ok" -eq 1 ]; then
+                    wl_restore_fail_closed_bss "$_iface" || true
+                    echo "$_want_h" > "$RUNDIR/steer_vap_${_iface}.hash"
+                    log_msg "synced STEER_VAP hw filter on $_iface (VID $_vid, $_cnt MACs, hw_macmode=$_want_mm)"
+                else
+                    wl_fail_closed "$_iface"
+                    rm -f "$RUNDIR/steer_vap_${_iface}.hash"
+                    log_msg "ERR: failed to verify STEER_VAP hw filter on $_iface (VID $_vid); holding fail-closed until retry"
+                fi
+            fi
+
+            # 1c. Always evict any station on this STEER_VAP not in its allowlist
+            for _sta in $(wl -i "$_iface" assoclist 2>/dev/null | awk '{print tolower($2)}'); do
+                [ -n "$_sta" ] || continue
+                if ! grep -qx "$_sta" "$_mfile" 2>/dev/null; then
+                    wl -i "$_iface" deauthenticate "$_sta" >/dev/null 2>&1 || true
+                    log_msg "evicted removed MAC $_sta from $_iface (VID $_vid)"
+                fi
+            done
+        done < "$RUNDIR/steered_vaps.new"
+    fi
+    rm -f "$RUNDIR"/steer_vid*.changed
+
+    # 2. Enforce denylist on every GUEST_VAP (exact hostapd deny_acl SHOW proof + prioritized hw denylist)
+    if [ -s "$RUNDIR/guest_vaps.new" ]; then
+        _gdf="$RUNDIR/steer_guest_deny.mac"
+        _ghw="$RUNDIR/steer_guest_hw_deny.mac"
+        _want_gh=$(sha256sum "$_gdf" 2>/dev/null | awk '{print $1}')
+        _hw_cnt=$(wc -l < "$_ghw" 2>/dev/null | tr -d ' ')
+        [ -n "$_hw_cnt" ] || _hw_cnt=0
+        _all_cnt=$(wc -l < "$_gdf" 2>/dev/null | tr -d ' ')
+        [ -n "$_all_cnt" ] || _all_cnt=0
+        while IFS='|' read -r _iface _vid; do
+            [ -n "$_iface" ] && [ -d "/sys/class/net/$_iface" ] || continue
+
+            # 2a. Software ACL (hostapd deny_mac_file — unlimited MACs, proven via deny_acl SHOW)
+            _ghapd_ok=0
+            _have_ghapd=$(cat "$RUNDIR/steer_guest_hapd_${_iface}.hash" 2>/dev/null || true)
+            if [ "$_want_gh" = "$_have_ghapd" ] && verify_hapd_acl "$_iface" deny_acl "$_gdf"; then
+                _ghapd_ok=1
+            else
+                _hp=$(cat "$RUNDIR/${_iface}.pid" 2>/dev/null || true)
+                if [ -n "$_hp" ] && kill -0 "$_hp" 2>/dev/null; then
+                    _hup_ok=0
+                    if kill -HUP "$_hp" 2>/dev/null; then
+                        sleep 1
+                        _hup_ok=1
+                    fi
+                    if [ "$_hup_ok" -eq 1 ] && kill -0 "$_hp" 2>/dev/null &&
+                       hostapd_cli -p "$HAPD_CTRL" -i "$_iface" status 2>/dev/null | grep -q "state=ENABLED" &&
+                       verify_hapd_acl "$_iface" deny_acl "$_gdf"; then
+                        echo "$_want_gh" > "$RUNDIR/steer_guest_hapd_${_iface}.hash"
+                        _ghapd_ok=1
+                        log_msg "verified hostapd deny_acl on GUEST_VAP $_iface (VID $_vid, $_all_cnt MACs)"
+                    else
+                        rm -f "$RUNDIR/steer_guest_hapd_${_iface}.hash"
+                        log_msg "ERR: hostapd deny_acl verification failed on GUEST_VAP $_iface; will retry"
+                    fi
+                else
+                    rm -f "$RUNDIR/steer_guest_hapd_${_iface}.hash"
+                    log_msg "ERR: hostapd pid missing on GUEST_VAP $_iface; will retry"
+                fi
+            fi
+
+            # 2b. Hardware silicon MAC filter (unconditional fail-closed on >64 unverified or hw install error!)
+            _have_gh=$(cat "$RUNDIR/steer_guest_${_iface}.hash" 2>/dev/null || true)
+            _mm=$(wl -i "$_iface" macmode 2>/dev/null | tr -d ' \r\n')
+            _pr=$(wl -i "$_iface" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+            _au=$(wl -i "$_iface" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+            _want_mm=0; _want_pf=0
+            if [ "$_hw_cnt" -gt 0 ]; then
+                _want_mm=1; _want_pf=1
+            fi
+            if [ "$_ghapd_ok" -ne 1 ]; then
+                wl_fail_closed "$_iface"
+                rm -f "$RUNDIR/steer_guest_${_iface}.hash"
+                log_msg "ERR: holding fail-closed hw on GUEST_VAP $_iface until hostapd >64 deny_acl verifies"
+            elif [ "$_want_gh" != "$_have_gh" ] || [ "$_mm" != "$_want_mm" ] || [ "$_pr" != "$_want_pf" ] || [ "$_au" != "$_want_pf" ] || [ -f "$RUNDIR/fail_closed_${_iface}" ]; then
+                _gv_ok=0
+                if [ "$_hw_cnt" -gt 0 ]; then
+                    if wl_apply_maclist "$_iface" "$_ghw" && wl_set_mode_verified "$_iface" 1 1; then
+                        _gv_ok=1
+                    fi
+                else
+                    if wl -i "$_iface" mac none >/dev/null 2>&1 && wl_set_mode_verified "$_iface" 0 0; then
+                        _gv_ok=1
+                    fi
+                fi
+                if [ "$_gv_ok" -eq 1 ]; then
+                    wl_restore_fail_closed_bss "$_iface" || true
+                    echo "$_want_gh" > "$RUNDIR/steer_guest_${_iface}.hash"
+                    log_msg "synced GUEST_VAP hw denylist on $_iface (VID $_vid, hostapd=$_all_cnt MACs, hw=$_hw_cnt MACs)"
+                else
+                    wl_fail_closed "$_iface"
+                    rm -f "$RUNDIR/steer_guest_${_iface}.hash"
+                    log_msg "ERR: failed to verify GUEST_VAP hw filter on $_iface (VID $_vid); holding fail-closed until retry"
+                fi
+            fi
+
+            # 2c. Always evict any known Trusted or Steered MAC still attached to GUEST_VAP
+            for _sta in $(wl -i "$_iface" assoclist 2>/dev/null | awk '{print tolower($2)}'); do
+                [ -n "$_sta" ] || continue
+                if grep -qx "$_sta" "$_gdf" 2>/dev/null; then
+                    wl -i "$_iface" deauthenticate "$_sta" >/dev/null 2>&1 || true
+                    log_msg "evicted known MAC $_sta from GUEST_VAP $_iface (VID $_vid)"
+                fi
+            done
+        done < "$RUNDIR/guest_vaps.new"
+    fi
+    rm -f "$RUNDIR/steer_guest_deny.changed"
+
+    # 3. Enforce primary wl0/wl1/wl2 MAC filter with exact SHA-256 + readback + verified .lkg rollback
+    # Branch on $STEER_POLICY FIRST so default-guest with empty steer_trusted.mac ALWAYS fails closed.
+    case "$STEER_POLICY" in
+        default-guest)
+            if [ ! -s "$RUNDIR/steer_trusted.mac" ]; then
+                log_msg "ERR: STEER_POLICY=default-guest has empty TRUSTED_MAC allowlist; holding primary radios fail-closed"
+                for _r in wl0 wl1 wl2; do
+                    [ -d "$SYS_NET_DIR/$_r" ] || continue
+                    wl_fail_closed "$_r" || true
+                    for _sta in $(wl -i "$_r" assoclist 2>/dev/null | awk '{print tolower($2)}'); do
+                        [ -n "$_sta" ] || continue
+                        wl -i "$_r" deauthenticate "$_sta" >/dev/null 2>&1 || true
+                    done
+                    rm -f "$RUNDIR/steer_pri_${_r}.hash"
+                done
+                _ssf_rc=1
+            else
+                _tfile="$RUNDIR/steer_trusted.mac"
+                _want_h="allow:$(sha256sum "$_tfile" 2>/dev/null | awk '{print $1}')"
+                for _r in wl0 wl1 wl2; do
+                    [ -d "$SYS_NET_DIR/$_r" ] || continue
+                    _have_h=$(cat "$RUNDIR/steer_pri_${_r}.hash" 2>/dev/null || true)
+                    _lkg="$RUNDIR/steer_pri_${_r}.lkg"
+                    _lkg_m=$(cat "$RUNDIR/steer_pri_${_r}.lkg_mode" 2>/dev/null || true)
+                    _mm=$(wl -i "$_r" macmode 2>/dev/null | tr -d ' \r\n')
+                    _pr=$(wl -i "$_r" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+                    _au=$(wl -i "$_r" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+                    if [ "$_want_h" != "$_have_h" ] || [ "$_mm" != "2" ] || [ "$_pr" != "1" ] || [ "$_au" != "1" ] || [ -f "$RUNDIR/fail_closed_${_r}" ]; then
+                        if wl_set_mode_verified "$_r" 2 1 && wl_apply_maclist "$_r" "$_tfile" && wl_set_mode_verified "$_r" 2 1; then
+                            cp "$_tfile" "$_lkg" 2>/dev/null && chmod 600 "$_lkg" 2>/dev/null || true
+                            echo "2" > "$RUNDIR/steer_pri_${_r}.lkg_mode"
+                            echo "$_want_h" > "$RUNDIR/steer_pri_${_r}.hash"
+                            wl_restore_fail_closed_bss "$_r" || _ssf_rc=1
+                            log_msg "synced primary TRUSTED allowlist on $_r ($(wc -l < "$_tfile" 2>/dev/null | tr -d ' ') MACs)"
+                        else
+                            _ssf_rc=1
+                            if [ "$_lkg_m" = "2" ] && [ -s "$_lkg" ] && wl_set_mode_verified "$_r" 2 1 && wl_apply_maclist "$_r" "$_lkg" && wl_set_mode_verified "$_r" 2 1; then
+                                wl_restore_fail_closed_bss "$_r" || true
+                                log_msg "ERR: primary TRUSTED allowlist update failed on $_r; restored verified .lkg allowlist"
+                            else
+                                wl_fail_closed "$_r" || true
+                                log_msg "ERR: primary TRUSTED allowlist install failed on $_r; holding fail-closed empty allowlist until retry"
+                            fi
+                            rm -f "$RUNDIR/steer_pri_${_r}.hash"
+                        fi
+                    fi
+                    # Always evict any station on primary br0 NOT in desired TRUSTED_MAC (including on fallback!)
+                    for _sta in $(wl -i "$_r" assoclist 2>/dev/null | awk '{print tolower($2)}'); do
+                        [ -n "$_sta" ] || continue
+                        if ! grep -qx "$_sta" "$_tfile" 2>/dev/null; then
+                            wl -i "$_r" deauthenticate "$_sta" >/dev/null 2>&1 || true
+                            log_msg "evicted non-trusted MAC $_sta off primary $_r (default-guest)"
+                        fi
+                    done
+                done
+            fi
+            ;;
+        default-trusted)
+            if [ -s "$RUNDIR/steer_primary_deny.mac" ]; then
+                _dfile="$RUNDIR/steer_primary_deny.mac"
+                _want_h="deny:$(sha256sum "$_dfile" 2>/dev/null | awk '{print $1}')"
+                for _r in wl0 wl1 wl2; do
+                    [ -d "$SYS_NET_DIR/$_r" ] || continue
+                    _have_h=$(cat "$RUNDIR/steer_pri_${_r}.hash" 2>/dev/null || true)
+                    _lkg="$RUNDIR/steer_pri_${_r}.lkg"
+                    _lkg_m=$(cat "$RUNDIR/steer_pri_${_r}.lkg_mode" 2>/dev/null || true)
+                    _mm=$(wl -i "$_r" macmode 2>/dev/null | tr -d ' \r\n')
+                    _pr=$(wl -i "$_r" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+                    _au=$(wl -i "$_r" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+                    if [ "$_want_h" != "$_have_h" ] || [ "$_mm" != "1" ] || [ "$_pr" != "1" ] || [ "$_au" != "1" ] || [ -f "$RUNDIR/fail_closed_${_r}" ]; then
+                        if wl_apply_maclist "$_r" "$_dfile" && wl_set_mode_verified "$_r" 1 1; then
+                            cp "$_dfile" "$_lkg" 2>/dev/null && chmod 600 "$_lkg" 2>/dev/null || true
+                            echo "1" > "$RUNDIR/steer_pri_${_r}.lkg_mode"
+                            echo "$_want_h" > "$RUNDIR/steer_pri_${_r}.hash"
+                            wl_restore_fail_closed_bss "$_r" || _ssf_rc=1
+                            log_msg "synced primary MAC-steer denylist on $_r ($(wc -l < "$_dfile" 2>/dev/null | tr -d ' ') MACs)"
+                        else
+                            _ssf_rc=1
+                            if [ "$_lkg_m" = "1" ] && [ -s "$_lkg" ] && wl_apply_maclist "$_r" "$_lkg" && wl_set_mode_verified "$_r" 1 1; then
+                                wl_restore_fail_closed_bss "$_r" || true
+                                log_msg "ERR: primary MAC-steer denylist update failed on $_r; restored verified .lkg denylist"
+                            else
+                                wl_fail_closed "$_r" || true
+                                log_msg "ERR: primary MAC-steer denylist install failed on $_r; holding fail-closed until retry"
+                            fi
+                            rm -f "$RUNDIR/steer_pri_${_r}.hash"
+                        fi
+                    fi
+                    # Always evict steered MACs off primary br0 (including on fallback!)
+                    for _sta in $(wl -i "$_r" assoclist 2>/dev/null | awk '{print tolower($2)}'); do
+                        [ -n "$_sta" ] || continue
+                        if grep -qx "$_sta" "$_dfile" 2>/dev/null; then
+                            wl -i "$_r" deauthenticate "$_sta" >/dev/null 2>&1 || true
+                            log_msg "steered MAC $_sta off primary $_r toward assigned VLAN"
+                        fi
+                    done
+                done
+            else
+                reset_primary_steer_filters
+            fi
+            ;;
+        *)
+            reset_primary_steer_filters
+            ;;
+    esac
+    return "$_ssf_rc"
+}
+
+# Record-scoped tc filter verifiers: split `tc filter show` on `^filter ` headers and require
+# priority, classifier, target, and classid/police action within the SAME filter record.
+tc_filter_has_vap_uplink() {
+    printf '%s\n' "$1" | awk '
+        function chk() { if (rec != "" && rec ~ /pref 50/ && rec ~ /u32/ && rec ~ /match 00000000\/00000000 at 0/ && rec ~ /police/) found = 1 }
+        /^filter / { chk(); rec = $0; next }
+        { rec = rec " " $0 }
+        END { chk(); exit (found ? 0 : 1) }
+    '
+}
+
+tc_filter_has_client_down() {
+    printf '%s\n' "$1" | awk -v m="$2" -v cid="$3" '
+        function chk() {
+            r = tolower(rec)
+            if (r != "" && r ~ /pref 10/ && r ~ /flower/ &&
+                r ~ ("dst_mac " tolower(m) "([ \t]|$)") &&
+                r ~ ("classid " tolower(cid) "([ \t]|$)")) found = 1
+        }
+        /^filter / { chk(); rec = $0; next }
+        { rec = rec " " $0 }
+        END { chk(); exit (found ? 0 : 1) }
+    '
+}
+
+tc_filter_has_client_up() {
+    printf '%s\n' "$1" | awk -v m="$2" '
+        function chk() {
+            r = tolower(rec)
+            if (r != "" && r ~ /pref 10/ && r ~ /flower/ &&
+                r ~ ("src_mac " tolower(m) "([ \t]|$)") &&
+                r ~ /police/ && r ~ /drop\/continue/) found = 1
+        }
+        /^filter / { chk(); rec = $0; next }
+        { rec = rec " " $0 }
+        END { chk(); exit (found ? 0 : 1) }
+    '
+}
+
+cmd_validate() {
+    target_conf="${1:-$CONF}"
+    if [ ! -f "$target_conf" ]; then
+        printf '{"ok":false,"errors":["config file not found: %s"],"warnings":[]}\n' "$(json_esc "$target_conf")"
+        return 1
+    fi
+
+    errs=""
+    warns=""
+    add_err() {
+        if [ -n "$errs" ]; then errs="${errs},"; fi
+        errs="${errs}\"$(json_esc "$1")\""
+    }
+    add_warn() {
+        if [ -n "$warns" ]; then warns="${warns},"; fi
+        warns="${warns}\"$(json_esc "$1")\""
+    }
+
+    read_globals "$target_conf" || true
+    n_vlans=0; n_vaps=0; n_ports=0
+    seen_vaps=""
+    rad_targets=""
+    s_wl0=""; s_wl1=""; s_wl2=""
+
+        case "$STEER_POLICY" in
+        off|default-trusted|default-guest) ;;
+        *) add_err "STEER_POLICY=$STEER_POLICY must be off, default-trusted, or default-guest" ;;
+    esac
+seen_steer_macs=""
+    seen_trusted_macs=""
+    n_steer_macs=0
+    n_trusted_macs=0
+    n_guest_vaps=0
+    steer_guest_ifaces=""
+    hapd_extra_lines=""
+
+    if [ -n "$MGMT_VLAN" ] && [ "$MGMT_VLAN" != "0" ] && [ "$MGMT_VLAN" != "1" ]; then
+        if ! is_valid_vid "$MGMT_VLAN"; then
+            add_err "MGMT_VLAN=$MGMT_VLAN must be 2..4094"
+        elif [ "$MGMT_VLAN_ALLOW" != "I_UNDERSTAND_LOCKOUT_RISK" ]; then
+            add_err "MGMT_VLAN=$MGMT_VLAN requires MGMT_VLAN_ALLOW=I_UNDERSTAND_LOCKOUT_RISK"
+        else
+            add_warn "MGMT_VLAN=$MGMT_VLAN enabled (strict=$MGMT_VLAN_STRICT)"
+        fi
+    fi
+
+    # Pre-scan RADIUS targets for EAP validation
+    while IFS='|' read -r kind target aip aport asecf _rest; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        [ "$kind" = "RADIUS" ] || continue
+        rad_targets="$rad_targets $target"
+        [ -n "$aip" ] || add_err "RADIUS|$target missing auth_ip"
+        if [ -z "$asecf" ] || { [ -f "$asecf" ] && [ ! -s "$asecf" ]; }; then
+            add_err "RADIUS|$target missing or empty auth_secret"
+        fi
+    done < "$target_conf"
+
+    lineno=0
+    while IFS= read -r rawline || [ -n "$rawline" ]; do
+        lineno=$((lineno + 1))
+        line=$(printf '%s' "$rawline" | tr -d '\r')
+        case "$line" in
+            ""|\#*|ENABLED=*|UPLINK_IF=*|GUARD_8021Q=*|WATCH_INTERVAL=*|MGMT_VLAN=*|MGMT_VLAN_ALLOW=*|MGMT_VLAN_STRICT=*|STEER_POLICY=*)
+                continue
+                ;;
+            VLAN\|*)
+                vid=$(printf '%s' "$line" | cut -d'|' -f2)
+                is_valid_vid "$vid" || add_err "line $lineno: invalid VLAN ID '$vid'"
+                n_vlans=$((n_vlans + 1))
+                ;;
+            VAP\|*|STEER_VAP\|*|GUEST_VAP\|*)
+                IFS='|' read -r _k radio slot vid sec iso hid ssid pskf <<EOF_VAP
+$line
+EOF_VAP
+                case "$radio" in wl0|wl1|wl2) ;; *) add_err "line $lineno: invalid radio '$radio'" ;; esac
+                case "$slot" in 1|2|3) ;; *) add_err "line $lineno: invalid slot '$slot' (must be 1..3)" ;; esac
+                is_valid_vid "$vid" || add_err "line $lineno: invalid VAP VID '$vid'"
+                case "$sec" in
+                    wpa2|wpa3|wpa23|open|owe|ppsk|wpa2-eap|wpa3-eap) ;;
+                    *) add_err "line $lineno: unsupported sec '$sec'" ;;
+                esac
+                if [ "$radio" = "wl2" ] && [ "$sec" = "open" ]; then
+                    add_err "line $lineno: 6 GHz (wl2) cannot use open; use wpa3 or owe"
+                fi
+                if [ "$radio" = "wl2" ] && { [ "$sec" = "wpa2" ] || [ "$sec" = "wpa23" ]; }; then
+                    add_warn "line $lineno: wl2 sec=$sec will auto-upgrade to wpa3"
+                fi
+                case "$iso" in 0|1) ;; *) add_err "line $lineno: isolate must be 0 or 1" ;; esac
+                if [ "$_k" = "GUEST_VAP" ]; then
+                    n_guest_vaps=$((n_guest_vaps + 1))
+                    steer_guest_ifaces="$steer_guest_ifaces ${radio}.${slot}"
+                    if [ "$iso" != "1" ]; then
+                        add_err "line $lineno: GUEST_VAP requires isolate=1 (client isolation)"
+                    fi
+                elif [ "$_k" = "STEER_VAP" ]; then
+                    steer_guest_ifaces="$steer_guest_ifaces ${radio}.${slot}"
+                fi
+                case "$hid" in 0|1) ;; *) add_err "line $lineno: hidden must be 0 or 1" ;; esac
+                [ -n "$ssid" ] || add_err "line $lineno: empty SSID"
+                if [ "${#ssid}" -gt 32 ]; then add_err "line $lineno: SSID exceeds 32 bytes"; fi
+                case "$sec" in
+                    wpa2|wpa3|wpa23|ppsk)
+                        _kdir="${NORVI_KEYS_DIR:-/data/norvi/keys}"
+                        case "$pskf" in
+                            "${_kdir}/"*)
+                                _kbase="${pskf#${_kdir}/}"
+                                case "$_kbase" in
+                                    ""|*/*|.*|*[!A-Za-z0-9._-]*)
+                                        add_err "line $lineno: key file '$pskf' must be a direct filename under $_kdir"
+                                        ;;
+                                    *)
+                                        if [ -L "$pskf" ] || [ ! -f "$pskf" ] || [ ! -s "$pskf" ]; then
+                                            add_err "line $lineno: missing, symlinked, or empty key file '$pskf'"
+                                        fi
+                                        ;;
+                                esac
+                                ;;
+                            *)
+                                add_err "line $lineno: key file '$pskf' must reside under $_kdir/"
+                                ;;
+                        esac
+                        ;;
+                    wpa2-eap|wpa3-eap)
+                        iface="${radio}.${slot}"
+                        case " $rad_targets " in
+                            *" $iface "*|*" * "*) ;;
+                            *) add_err "line $lineno: $iface ($sec) requires matching RADIUS directive" ;;
+                        esac
+                        ;;
+                esac
+                iface="${radio}.${slot}"
+                case " $seen_vaps " in
+                    *" $iface "*) add_err "line $lineno: duplicate VAP $iface" ;;
+                esac
+                seen_vaps="$seen_vaps $iface"
+                case "$radio" in
+                    wl0) s_wl0="$s_wl0 $slot" ;;
+                    wl1) s_wl1="$s_wl1 $slot" ;;
+                    wl2) s_wl2="$s_wl2 $slot" ;;
+                esac
+                n_vaps=$((n_vaps + 1))
+                ;;
+            LANPORT\|*)
+                pif=$(printf '%s' "$line" | cut -d'|' -f2)
+                vid=$(printf '%s' "$line" | cut -d'|' -f3)
+                case "$pif" in eth1.0|eth2.0|eth3.0|eth4.0|eth5.0) ;; *) add_err "line $lineno: invalid LANPORT '$pif'" ;; esac
+                is_valid_vid "$vid" || add_err "line $lineno: invalid LANPORT VID '$vid'"
+                n_ports=$((n_ports + 1))
+                ;;
+            ROAM\|*)
+                IFS='|' read -r _k tgt k11 v11 r11 md ftds _nas <<EOF_R
+$line
+EOF_R
+                if [ "$r11" = "1" ] && [ -n "$md" ]; then
+                    case "$md" in
+                        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+                        *) add_err "line $lineno: ROAM mobility_domain '$md' must be 4 hex chars" ;;
+                    esac
+                fi
+                ;;
+            TRUSTED_MAC\|*)
+                IFS='|' read -r _k tmac _rest <<EOF_TM
+$line
+EOF_TM
+                tmac_n=$(norm_mac "$tmac")
+                if ! is_valid_mac "$tmac_n"; then
+                    add_err "line $lineno: invalid TRUSTED_MAC '$tmac'"
+                else
+                    case " $seen_steer_macs " in
+                        *" ${tmac_n}="*) add_err "line $lineno: MAC $tmac_n listed in both TRUSTED_MAC and STEER_MAC" ;;
+                    esac
+                    case " $seen_trusted_macs " in
+                        *" ${tmac_n} "*) add_warn "line $lineno: duplicate TRUSTED_MAC $tmac_n" ;;
+                        *)
+                            seen_trusted_macs="$seen_trusted_macs ${tmac_n}"
+                            n_trusted_macs=$((n_trusted_macs + 1))
+                            ;;
+                    esac
+                fi
+                ;;
+            STEER_MAC\|*)
+                IFS='|' read -r _k smac svid _rest <<EOF_SM
+$line
+EOF_SM
+                smac_n=$(norm_mac "$smac")
+                if ! is_valid_mac "$smac_n"; then
+                    add_err "line $lineno: invalid STEER_MAC '$smac'"
+                elif ! is_valid_vid "$svid"; then
+                    add_err "line $lineno: invalid STEER_MAC VID '$svid'"
+                else
+                    case " $seen_trusted_macs " in
+                        *" ${smac_n} "*) add_err "line $lineno: MAC $smac_n listed in both TRUSTED_MAC and STEER_MAC" ;;
+                    esac
+                    case " $seen_steer_macs " in
+                        *" ${smac_n}="*)
+                            case " $seen_steer_macs " in
+                                *" ${smac_n}=${svid} "*) add_warn "line $lineno: duplicate STEER_MAC $smac_n (VID $svid)" ;;
+                                *) add_err "line $lineno: conflicting VIDs for STEER_MAC $smac_n" ;;
+                            esac
+                            ;;
+                        *)
+                            seen_steer_macs="$seen_steer_macs ${smac_n}=${svid}"
+                            n_steer_macs=$((n_steer_macs + 1))
+                            ;;
+                    esac
+                fi
+                ;;
+            ROAM_PEER\|*|RADIUS\|*)
+                ;;
+            HAPD_EXTRA\|*)
+                IFS='|' read -r _k htgt hdir <<EOF_HE
+$line
+EOF_HE
+                hapd_extra_lines="${hapd_extra_lines}${lineno}|${htgt}|${hdir}
+"
+                ;;
+            *)
+                add_err "line $lineno: unrecognized directive"
+                ;;
+        esac
+    done < "$target_conf"
+
+    # Warn if per-radio slot numbering skips slot 1 (Broadcom interface_create allocates lowest free slot)
+    for pair in "wl0:$s_wl0" "wl1:$s_wl1" "wl2:$s_wl2"; do
+        rname="${pair%%:*}"
+        slots="${pair#*:}"
+        [ -n "$slots" ] || continue
+        case " $slots " in
+            *" 1 "*) ;;
+            *) add_err "$rname slots ($slots) must start at slot 1 (contiguous 1..N)" ;;
+        esac
+        case " $slots " in
+            *" 3 "*)
+                case " $slots " in
+                    *" 2 "*) ;;
+                    *) add_err "$rname slot 3 requires slot 2 (contiguous 1..N)" ;;
+                esac
+                ;;
+        esac
+    done
+
+    if [ "$STEER_POLICY" = "default-trusted" ] && [ "$n_steer_macs" -gt 64 ]; then
+        add_err "STEER_POLICY=default-trusted supports at most 64 unique STEER_MAC entries (Broadcom primary wl mac cap); use default-guest for >64 IoT MACs"
+    fi
+
+    if [ "$STEER_POLICY" = "default-guest" ]; then
+        if [ "$n_trusted_macs" -lt 1 ]; then
+            add_err "STEER_POLICY=default-guest requires at least 1 TRUSTED_MAC (prevents primary lockout)"
+        fi
+        if [ "$n_trusted_macs" -gt 64 ]; then
+            add_err "STEER_POLICY=default-guest supports at most 64 TRUSTED_MAC entries (Broadcom wl mac cap)"
+        fi
+        if [ "$n_guest_vaps" -lt 1 ]; then
+            add_err "STEER_POLICY=default-guest requires at least 1 GUEST_VAP directive"
+        fi
+    fi
+
+    # Enforce strict allowlist on HAPD_EXTRA directives across ALL interfaces
+    if [ -n "$hapd_extra_lines" ]; then
+        while IFS='|' read -r hline htgt hdir; do
+            [ -n "$hline" ] || continue
+            case "$hdir" in
+                *=*)
+                    _hkey="${hdir%%=*}"
+                    _hval="${hdir#*=}"
+                    case "$_hkey" in
+                        beacon_int|dtim_period|wmm_enabled|uapsd_advertisement_enabled|disassoc_low_ack|ap_max_inactivity|max_num_sta|bss_load_update_period|chan_util_avg_period|country_code|ieee80211d|ieee80211h|rts_threshold|fragm_threshold|preamble|short_slot_time|tx_queue_data2_aifs|tx_queue_data2_cwmin|tx_queue_data2_cwmax|tx_queue_data2_burst)
+                            case "$_hval" in
+                                ""|*[!A-Za-z0-9._-]*)
+                                    add_err "line $hline: HAPD_EXTRA invalid value for '$_hkey'"
+                                    ;;
+                            esac
+                            ;;
+                        *)
+                            add_err "line $hline: HAPD_EXTRA directive '$_hkey' is not in the safe tuning allowlist ($htgt)"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    add_err "line $hline: HAPD_EXTRA must be key=value"
+                    ;;
+            esac
+        done <<EOF_HE_CHK
+$hapd_extra_lines
+EOF_HE_CHK
+    fi
+
+    if [ -z "$errs" ]; then
+        printf '{"ok":true,"enabled":%s,"vlans":%s,"vaps":%s,"lanports":%s,"errors":[],"warnings":[%s]}\n' \
+            "$([ "$ENABLED" = "1" ] && echo true || echo false)" "$n_vlans" "$n_vaps" "$n_ports" "$warns"
+        return 0
+    else
+        printf '{"ok":false,"enabled":%s,"vlans":%s,"vaps":%s,"lanports":%s,"errors":[%s],"warnings":[%s]}\n' \
+            "$([ "$ENABLED" = "1" ] && echo true || echo false)" "$n_vlans" "$n_vaps" "$n_ports" "$errs" "$warns"
+        return 1
+    fi
+}
+
+cmd_apply() {
+    run_locked wait _apply_locked
+}
+
+cmd_apply_locked() {
+    mkdir -p "$RUNDIR" "$HAPD_CTRL"
+    chmod 700 "$RUNDIR" "$HAPD_CTRL"
+
+    _orig_conf="$CONF"
+    if [ ! -f "$_orig_conf" ]; then
+        cmd_stop_locked
+        return 0
+    fi
+    if ! ( umask 077 && cp "$_orig_conf" "$RUNDIR/conf.snap" 2>/dev/null && chmod 600 "$RUNDIR/conf.snap" 2>/dev/null ); then
+        rm -f "$RUNDIR/conf.snap"
+        log_msg "ERR: failed to create atomic config snapshot from $_orig_conf"
+        return 1
+    fi
+    CONF="$RUNDIR/conf.snap"
+
+    if ! read_globals "$CONF" || [ "$ENABLED" != "1" ]; then
+        CONF="$_orig_conf"
+        rm -f "$RUNDIR/conf.snap"
+        cmd_stop_locked
+        return 0
+    fi
+
+    : > "$RUNDIR/managed_vlans.new"
+    : > "$RUNDIR/managed_vaps.new"
+    : > "$RUNDIR/steered_vaps.new"
+    : > "$RUNDIR/guest_vaps.new"
+    : > "$RUNDIR/managed_ports.new"
+
+    apply_rc=0
+    if ! ensure_ebtables_guard || ! ensure_vlan_input_guard || ! ensure_l3_isolation; then
+        log_msg "ERR: VLAN L2/L3 isolation guard enforcement failed; taking down managed VAPs fail-closed"
+        if [ -f "$RUNDIR/managed_vaps" ]; then
+            while IFS='|' read -r _fv _fvid; do
+                [ -n "$_fv" ] && stop_vap "$_fv"
+            done < "$RUNDIR/managed_vaps"
+        fi
+        CONF="$_orig_conf"
+        rm -f "$RUNDIR/conf.snap"
+        return 1
+    fi
+    ensure_mgmt_vlan || apply_rc=1
+    prepare_steer_mac_files
+
+    # Sync persistent client blocklist BEFORE VAP admission on boot — fail closed on failure
+    if [ -x "$AP_CTL_BIN" ] && [ -s "$DATA_DIR/blocklist.txt" ] && [ ! -f "$RUNDIR/block_boot_synced" ]; then
+        if "$AP_CTL_BIN" block-sync >/dev/null 2>&1; then
+            date +%s > "$RUNDIR/block_boot_synced" 2>/dev/null || true
+            log_msg "synced persistent blocklist prior to VAP admission"
+        else
+            log_msg "ERR: persistent blocklist pre-admission sync failed; taking down managed VAPs fail-closed"
+            if [ -f "$RUNDIR/managed_vaps" ]; then
+                while IFS='|' read -r _fv _fvid; do
+                    [ -n "$_fv" ] && stop_vap "$_fv"
+                done < "$RUNDIR/managed_vaps"
+            fi
+            CONF="$_orig_conf"
+            rm -f "$RUNDIR/conf.snap"
+            return 1
+        fi
+    fi
+
+    # Pass 1: explicit VLAN|<vid>
+    while IFS='|' read -r kind a _rest; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        case "$kind" in
+            VLAN) [ -n "$a" ] && ensure_vlan_bridge "$(printf '%s' "$a" | tr -d '\r')" ;;
+        esac
+    done < "$CONF"
+
+    : > "$RUNDIR/desired_vaps.new"
+    # Pass 2: VAP & STEER_VAP rules
+    while IFS='|' read -r kind radio slot vid sec isolate hidden ssid psk_file; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        case "$kind" in
+            VAP)
+                psk_file=$(printf '%s' "$psk_file" | tr -d '\r')
+                echo "${radio}.${slot}|${vid}" >> "$RUNDIR/desired_vaps.new"
+                ensure_vap "$radio" "$slot" "$vid" "$sec" "$isolate" "$hidden" "$ssid" "$psk_file" 0 || apply_rc=1
+                ;;
+            STEER_VAP)
+                psk_file=$(printf '%s' "$psk_file" | tr -d '\r')
+                echo "${radio}.${slot}|${vid}" >> "$RUNDIR/desired_vaps.new"
+                ensure_vap "$radio" "$slot" "$vid" "$sec" "$isolate" "$hidden" "$ssid" "$psk_file" 1 || apply_rc=1
+                ;;
+            GUEST_VAP)
+                psk_file=$(printf '%s' "$psk_file" | tr -d '\r')
+                echo "${radio}.${slot}|${vid}" >> "$RUNDIR/desired_vaps.new"
+                ensure_vap "$radio" "$slot" "$vid" "$sec" "$isolate" "$hidden" "$ssid" "$psk_file" 2 || apply_rc=1
+                ;;
+        esac
+    done < "$CONF"
+
+    # Pass 2b: enforce Single-SSID MAC steering on STEER_VAPs and primary radios
+    sync_steer_filters || apply_rc=1
+    mv "$RUNDIR/steered_vaps.new" "$RUNDIR/steered_vaps"
+    mv "$RUNDIR/guest_vaps.new" "$RUNDIR/guest_vaps"
+
+    # Pass 2c: boot-seed and self-heal rate-limit SKIPLOG/tc state without clobbering runtime overrides
+    if [ -x "$AP_CTL_BIN" ] && { [ -s "$RL_DIR/rules.db" ] || [ -s "$DATA_DIR/ratelimits.conf" ] || [ -f "$RL_DIR/reconcile_failed" ]; }; then
+        _rl_need=0
+        if [ -f "$RL_DIR/reconcile_failed" ]; then
+            _rl_need=1
+        elif [ ! -f "$RL_DIR/rules.db" ] && [ -s "$DATA_DIR/ratelimits.conf" ]; then
+            _rl_need=1
+        elif [ -s "$RL_DIR/rules.db" ]; then
+            _skiplog_rules=$(ebtables -t filter -L NORVI_RATE_SKIPLOG 2>/dev/null || true)
+            if ! ebtables -t filter -L FORWARD 2>/dev/null | grep -q "NORVI_RATE_SKIPLOG" || [ -z "$_skiplog_rules" ]; then
+                _rl_need=1
+            else
+                # Verify per-target bidirectional SKIPLOG rules (normalizing ebtables unpadded MAC octets)
+                if ! printf '%s\n' "$_skiplog_rules" | awk -F'|' '
+                    function p2(x) { x = tolower(x); return (length(x) == 1 ? "0" x : x) }
+                    function nmac(s,   o, n) {
+                        n = split(s, o, ":")
+                        if (n != 6) return tolower(s)
+                        return p2(o[1])":"p2(o[2])":"p2(o[3])":"p2(o[4])":"p2(o[5])":"p2(o[6])
+                    }
+                    FNR == NR {
+                        if ($0 ~ /-j[ \t]+SKIPLOG/) {
+                            split($0, f, /[ \t]+/)
+                            for (i = 1; i < length(f); i++) {
+                                if (f[i] == "-i") in_if[f[i+1]] = 1
+                                else if (f[i] == "-o") out_if[f[i+1]] = 1
+                                else if (f[i] == "-s") src_m[nmac(f[i+1])] = 1
+                                else if (f[i] == "-d") dst_m[nmac(f[i+1])] = 1
+                            }
+                        }
+                        next
+                    }
+                    $1 == "VAP" && $2 != "" {
+                        if (!in_if[$2] || !out_if[$2]) bad = 1
+                    }
+                    $1 == "CLIENT" && $2 != "" {
+                        m = nmac($2)
+                        if (!src_m[m] || !dst_m[m]) bad = 1
+                    }
+                    END { exit (bad ? 1 : 0) }
+                ' - "$RL_DIR/rules.db" 2>/dev/null; then
+                    _rl_need=1
+                fi
+
+                # Verify per-VAP and per-CLIENT tc qdiscs, HTB classes, and direction-specific filters/policers
+                if [ "$_rl_need" -eq 0 ]; then
+                    _c_dn_list=""; _c_up_list=""
+                    while IFS='|' read -r _rk _rt _rdn _rup; do
+                        case "$_rk" in
+                            VAP)
+                                [ -d "$SYS_NET_DIR/$_rt" ] || continue
+                                if [ "${_rdn:-0}" -gt 0 ] 2>/dev/null; then
+                                    _q_v=$(tc qdisc show dev "$_rt" 2>/dev/null || true)
+                                    _c_v=$(tc class show dev "$_rt" 2>/dev/null || true)
+                                    if ! printf '%s\n' "$_q_v" | grep -q "htb 1:" || \
+                                       ! printf '%s\n' "$_c_v" | grep -q "1:1 " || \
+                                       ! printf '%s\n' "$_c_v" | grep -q "1:999 "; then
+                                        _rl_need=1; break
+                                    fi
+                                fi
+                                if [ "${_rup:-0}" -gt 0 ] 2>/dev/null; then
+                                    _q_v=$(tc qdisc show dev "$_rt" 2>/dev/null || true)
+                                    _f_in=$(tc filter show dev "$_rt" parent ffff: 2>/dev/null || true)
+                                    if ! printf '%s\n' "$_q_v" | grep -q "ingress ffff:" || \
+                                       ! tc_filter_has_vap_uplink "$_f_in"; then
+                                        _rl_need=1; break
+                                    fi
+                                fi
+                                ;;
+                            CLIENT)
+                                _cm=$(norm_mac "$_rt")
+                                [ "${_rdn:-0}" -gt 0 ] 2>/dev/null && _c_dn_list="${_c_dn_list} ${_cm}"
+                                [ "${_rup:-0}" -gt 0 ] 2>/dev/null && _c_up_list="${_c_up_list} ${_cm}"
+                                ;;
+                        esac
+                    done < "$RL_DIR/rules.db"
+
+                    if [ "$_rl_need" -eq 0 ] && { [ -n "$_c_dn_list" ] || [ -n "$_c_up_list" ]; }; then
+                        for _wd in "$SYS_NET_DIR"/wl*; do
+                            [ -d "$_wd" ] || continue
+                            _wv=$(basename "$_wd")
+                            if [ -n "$_c_dn_list" ]; then
+                                _q_w=$(tc qdisc show dev "$_wv" 2>/dev/null || true)
+                                _c_w=$(tc class show dev "$_wv" 2>/dev/null || true)
+                                _f_w=$(tc filter show dev "$_wv" parent 1: 2>/dev/null || true)
+                                if ! printf '%s\n' "$_q_w" | grep -q "htb 1:"; then
+                                    _rl_need=1; break
+                                fi
+                                _cslot=10
+                                for _cm in $_c_dn_list; do
+                                    if ! printf '%s\n' "$_c_w" | grep -q "1:${_cslot} " || \
+                                       ! tc_filter_has_client_down "$_f_w" "$_cm" "1:${_cslot}"; then
+                                        _rl_need=1; break
+                                    fi
+                                    _cslot=$((_cslot + 1))
+                                done
+                                [ "$_rl_need" -eq 1 ] && break
+                            fi
+                            if [ -n "$_c_up_list" ]; then
+                                _q_w=$(tc qdisc show dev "$_wv" 2>/dev/null || true)
+                                _fi_w=$(tc filter show dev "$_wv" parent ffff: 2>/dev/null || true)
+                                if ! printf '%s\n' "$_q_w" | grep -q "ingress ffff:"; then
+                                    _rl_need=1; break
+                                fi
+                                for _cm in $_c_up_list; do
+                                    if ! tc_filter_has_client_up "$_fi_w" "$_cm"; then
+                                        _rl_need=1; break
+                                    fi
+                                done
+                                [ "$_rl_need" -eq 1 ] && break
+                            fi
+                        done
+                    fi
+                fi
+            fi
+        fi
+        if [ "$_rl_need" -eq 1 ]; then
+            "$AP_CTL_BIN" ratelimit-reconcile >/dev/null 2>&1 || apply_rc=1
+        fi
+    fi
+
+    # Pass 3: LANPORT rules
+    while IFS='|' read -r kind port_if vid _rest; do
+        kind=$(printf '%s' "$kind" | tr -d '\r')
+        case "$kind" in
+            LANPORT)
+                ensure_lanport_vlan "$port_if" "$(printf '%s' "$vid" | tr -d '\r')"
+                ;;
+        esac
+    done < "$CONF"
+
+    # Cleanup ONLY VAPs removed from config (never prune transiently failed desired VAPs)
+    if [ -f "$RUNDIR/managed_vaps" ]; then
+        while IFS='|' read -r old_if old_vid; do
+            [ -n "$old_if" ] || continue
+            if ! grep -q "^${old_if}|" "$RUNDIR/desired_vaps.new" 2>/dev/null; then
+                log_msg "removing obsolete VAP $old_if"
+                stop_vap "$old_if"
+            fi
+        done < "$RUNDIR/managed_vaps"
+    fi
+    mv "$RUNDIR/desired_vaps.new" "$RUNDIR/managed_vaps"
+    rm -f "$RUNDIR/managed_vaps.new"
+
+    # Restore obsolete LANPORTs back to br0
+    if [ -f "$RUNDIR/managed_ports" ]; then
+        while IFS='|' read -r old_p old_vid; do
+            [ -n "$old_p" ] || continue
+            if ! grep -q "^${old_p}|" "$RUNDIR/managed_ports.new" 2>/dev/null; then
+                brctl delif "br${old_vid}" "$old_p" 2>/dev/null || true
+                brctl addif br0 "$old_p" 2>/dev/null || true
+                ip link set "$old_p" down 2>/dev/null || true
+                sleep 1
+                ip link set "$old_p" up 2>/dev/null || true
+                log_msg "restored LAN port $old_p back to br0"
+            fi
+        done < "$RUNDIR/managed_ports"
+    fi
+    mv "$RUNDIR/managed_ports.new" "$RUNDIR/managed_ports"
+
+    # Cleanup obsolete VLAN bridges
+    if [ -f "$RUNDIR/managed_vlans" ]; then
+        while IFS= read -r old_vid; do
+            [ -n "$old_vid" ] || continue
+            if ! grep -qx "$old_vid" "$RUNDIR/managed_vlans.new" 2>/dev/null; then
+                br="br${old_vid}"
+                vdev="${UPLINK_IF}.${old_vid}"
+                ip link set "$br" down 2>/dev/null || true
+                brctl delif "$br" "$vdev" 2>/dev/null || true
+                brctl delbr "$br" 2>/dev/null || true
+                ip link set "$vdev" down 2>/dev/null || true
+                ip link del "$vdev" 2>/dev/null || true
+                log_msg "removed obsolete VLAN $old_vid ($br / $vdev)"
+            fi
+        done < "$RUNDIR/managed_vlans"
+    fi
+    mv "$RUNDIR/managed_vlans.new" "$RUNDIR/managed_vlans"
+
+    if [ "$apply_rc" -eq 0 ]; then
+        date +%s > "$RUNDIR/boot_synced" 2>/dev/null || true
+    fi
+    CONF="$_orig_conf"
+    rm -f "$RUNDIR/conf.snap"
+    return "$apply_rc"
+}
+
+cmd_stop() {
+    run_locked wait _stop_locked
+}
+
+cmd_stop_locked() {
+    read_globals "$CONF" 2>/dev/null || true
+
+    if [ -f "$RUNDIR/managed_vaps" ]; then
+        while IFS='|' read -r iface _vid; do
+            [ -n "$iface" ] && stop_vap "$iface"
+        done < "$RUNDIR/managed_vaps"
+        rm -f "$RUNDIR/managed_vaps"
+    fi
+    for pf in "$RUNDIR"/wl*.pid; do
+        [ -f "$pf" ] || continue
+        base=$(basename "$pf" .pid)
+        stop_vap "$base"
+    done
+
+    if [ -f "$RUNDIR/managed_ports" ]; then
+        while IFS='|' read -r port_if vid; do
+            [ -n "$port_if" ] || continue
+            brctl delif "br${vid}" "$port_if" 2>/dev/null || true
+            brctl addif br0 "$port_if" 2>/dev/null || true
+        done < "$RUNDIR/managed_ports"
+        rm -f "$RUNDIR/managed_ports"
+    fi
+
+    if [ -f "$RUNDIR/managed_vlans" ]; then
+        while IFS= read -r vid; do
+            [ -n "$vid" ] || continue
+            br="br${vid}"
+            vdev="${UPLINK_IF}.${vid}"
+            ip link set "$br" down 2>/dev/null || true
+            brctl delif "$br" "$vdev" 2>/dev/null || true
+            brctl delbr "$br" 2>/dev/null || true
+            ip link set "$vdev" down 2>/dev/null || true
+            ip link del "$vdev" 2>/dev/null || true
+        done < "$RUNDIR/managed_vlans"
+        rm -f "$RUNDIR/managed_vlans"
+    fi
+
+    if [ -f "$RUNDIR/managed_mgmt_vlan" ]; then
+        old_mv=$(cat "$RUNDIR/managed_mgmt_vlan" 2>/dev/null)
+        if [ -n "$old_mv" ]; then
+            brctl addif br0 "$UPLINK_IF" 2>/dev/null || true
+            brctl delif br0 "${UPLINK_IF}.${old_mv}" 2>/dev/null || true
+            ip link set "${UPLINK_IF}.${old_mv}" down 2>/dev/null || true
+            ip link del "${UPLINK_IF}.${old_mv}" 2>/dev/null || true
+        fi
+        rm -f "$RUNDIR/managed_mgmt_vlan"
+    fi
+
+    reset_primary_steer_filters
+    rm -f "$RUNDIR"/steer_* "$RUNDIR/steered_vaps" "$RUNDIR/steered_vaps.new" "$RUNDIR/guest_vaps" "$RUNDIR/guest_vaps.new" "$RUNDIR/block_boot_synced"
+    remove_ebtables_guard
+    remove_vlan_input_guard
+    remove_l3_isolation
+    rm -rf "$HAPD_CTRL"
+    log_msg "stopped all managed VLANs and VAPs"
+    return 0
+}
+
+cmd_stop_watch() {
+    if [ -f "$WATCH_PIDFILE" ]; then
+        wpid=$(cat "$WATCH_PIDFILE" 2>/dev/null)
+        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+            kill "$wpid" 2>/dev/null || true
+        fi
+        rm -f "$WATCH_PIDFILE"
+    fi
+}
+
+cmd_watch() {
+    mkdir -p "$RUNDIR"
+    if [ -f "$WATCH_PIDFILE" ]; then
+        oldp=$(cat "$WATCH_PIDFILE" 2>/dev/null)
+        if [ -n "$oldp" ] && [ "$oldp" != "$$" ] && kill -0 "$oldp" 2>/dev/null; then
+            exit 0
+        fi
+    fi
+    echo "$$" > "$WATCH_PIDFILE"
+    log_msg "watchdog started (pid=$$)"
+
+    waited=0
+    while [ "$waited" -lt 90 ]; do
+        ch0=$(get_radio_primary_channel wl0)
+        [ -n "$ch0" ] && break
+        sleep 3
+        waited=$((waited + 3))
+    done
+
+    while true; do
+        read_globals "$CONF" 2>/dev/null || true
+        if [ "$ENABLED" = "1" ]; then
+            cmd_apply >/dev/null 2>&1 || true
+        else
+            if [ -f "$RUNDIR/managed_vaps" ] || [ -f "$RUNDIR/managed_vlans" ] || [ -f "$RUNDIR/managed_ports" ]; then
+                cmd_stop >/dev/null 2>&1 || true
+            fi
+        fi
+        iv="${WATCH_INTERVAL:-15}"
+        [ "$iv" -lt 5 ] 2>/dev/null && iv=15
+        sleep "$iv"
+    done
+}
+
+cmd_status() {
+    read_globals "$CONF" 2>/dev/null || true
+    wpid="none"
+    if [ -f "$WATCH_PIDFILE" ]; then
+        p=$(cat "$WATCH_PIDFILE" 2>/dev/null)
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && wpid="$p"
+    fi
+    guard="off"
+    ebtables -L NORVI_VLAN_GUARD >/dev/null 2>&1 && guard="active"
+    in_guard="off"
+    ebtables -L NORVI_VLAN_INPUT_GUARD >/dev/null 2>&1 && in_guard="active"
+    l3_guard="off"
+    iptables -L NORVI_VLAN_L3_IN -n >/dev/null 2>&1 && iptables -L NORVI_VLAN_L3_FWD -n >/dev/null 2>&1 && l3_guard="active"
+    ipf=$(cat "$PROC_SYS_DIR/net/ipv4/ip_forward" 2>/dev/null || echo "?")
+
+    echo "config=$CONF enabled=$ENABLED steer_policy=$STEER_POLICY uplink=$UPLINK_IF ebtables_guard=$guard input_guard=$in_guard l3_guard=$l3_guard ip_forward=$ipf watchdog_pid=$wpid"
+    echo "=== VLAN INTERFACES ==="
+    cat /proc/net/vlan/config 2>/dev/null || true
+    echo "=== BRIDGES ==="
+    brctl show 2>/dev/null || true
+    echo "=== MANAGED VAPS ==="
+    if [ -f "$RUNDIR/managed_vaps" ]; then
+        while IFS='|' read -r iface vid; do
+            [ -n "$iface" ] || continue
+            bssid=$(cat "/sys/class/net/$iface/address" 2>/dev/null || echo "missing")
+            st=$(hostapd_cli -p "$HAPD_CTRL" -i "$iface" status 2>/dev/null | awk -F= '/^state=|^ssid\[0\]=|^channel=|^num_sta\[0\]=/ {printf "%s=%s ", $1, $2}')
+            echo "  $iface vid=$vid bssid=$bssid $st"
+        done < "$RUNDIR/managed_vaps"
+    else
+        echo "  (none)"
+    fi
+    if [ -f "$LOGFILE" ]; then
+        echo "=== RECENT LOG ==="
+        tail -n 10 "$LOGFILE"
+    fi
+}
+
+wl_verify_maclist_sha() {
+    _vr="$1"
+    _v_want_sha="$2"
+    [ -n "$_v_want_sha" ] || return 1
+    _v_raw=$(wl -i "$_vr" mac 2>/dev/null) || return 1
+    _v_got_sha=$(printf '%s\n' "$_v_raw" | awk '
+        NF {
+            if (NF == 2 && tolower($1) == "mac") { m = tolower($2) }
+            else if (NF == 1) { m = tolower($1) }
+            else { bad = 1; next }
+            if (m ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+                if (!seen[m]++) arr[++n] = m
+            } else {
+                bad = 1
+            }
+        }
+        END {
+            if (bad || n == 0) { print "INVALID"; exit 0 }
+            for (i = 2; i <= n; i++) {
+                k = arr[i]; j = i - 1
+                while (j >= 1 && arr[j] > k) { arr[j+1] = arr[j]; j-- }
+                arr[j+1] = k
+            }
+            for (i = 1; i <= n; i++) print arr[i]
+        }' | sha256sum 2>/dev/null | awk '{print $1}') || return 1
+    [ -n "$_v_got_sha" ] && [ "$_v_got_sha" = "$_v_want_sha" ]
+}
+
+boot_lockdown_force_down_all() {
+    _fd_rc=0
+    for _bl_dr in wl0 wl1 wl2; do
+        [ -d "$SYS_NET_DIR/$_bl_dr" ] || continue
+        _bl_prev=$(wl -i "$_bl_dr" bss 2>/dev/null | tr -d ' \r\n')
+        [ "$_bl_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_bl_dr}" 2>/dev/null || true
+        if ! wl -i "$_bl_dr" bss down >/dev/null 2>&1; then
+            log_msg "boot-lockdown: ERR fallback bss down failed on $_bl_dr"
+            _fd_rc=1
+        fi
+    done
+    return "$_fd_rc"
+}
+
+boot_lockdown_enforce_pass() {
+    _bl_tfile="$1"
+    _bl_want_sha="$2"
+    if [ ! -s "$_bl_tfile" ] || [ -z "$_bl_want_sha" ]; then
+        boot_lockdown_force_down_all || true
+        return 1
+    fi
+    _bl_fail=0
+    for _bl_r in wl0 wl1 wl2; do
+        [ -d "$SYS_NET_DIR/$_bl_r" ] || continue
+        _bl_mm=$(wl -i "$_bl_r" macmode 2>/dev/null | tr -d ' \r\n')
+        _bl_pr=$(wl -i "$_bl_r" probresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+        _bl_au=$(wl -i "$_bl_r" authresp_mac_filter 2>/dev/null | tr -d ' \r\n')
+        if [ "$_bl_mm" != "2" ] || [ "$_bl_pr" != "1" ] || [ "$_bl_au" != "1" ] || ! wl_verify_maclist_sha "$_bl_r" "$_bl_want_sha" || [ -f "$RUNDIR/fail_closed_${_bl_r}" ]; then
+            if wl_set_mode_verified "$_bl_r" 2 1 && \
+               wl_apply_maclist "$_bl_r" "$_bl_tfile" 2>/dev/null && \
+               wl_set_mode_verified "$_bl_r" 2 1 && \
+               wl_verify_maclist_sha "$_bl_r" "$_bl_want_sha"; then
+                if wl_restore_fail_closed_bss "$_bl_r"; then
+                    log_msg "boot-lockdown: verified macmode=2 + TRUSTED_MAC sha on $_bl_r"
+                else
+                    _bl_fail=1
+                fi
+            else
+                _bl_fail=1
+                _bl_prev=$(wl -i "$_bl_r" bss 2>/dev/null | tr -d ' \r\n')
+                [ "$_bl_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_bl_r}" 2>/dev/null || true
+                if wl -i "$_bl_r" bss down >/dev/null 2>&1; then
+                    log_msg "boot-lockdown: ERR enforcement failed on $_bl_r; holding primary BSS down fail-closed"
+                else
+                    log_msg "boot-lockdown: ERR enforcement AND fallback bss down failed on $_bl_r"
+                fi
+            fi
+        fi
+        _bl_assoc_raw=""
+        if ! _bl_assoc_raw=$(wl -i "$_bl_r" assoclist 2>/dev/null); then
+            _bl_fail=1
+            _bl_prev=$(wl -i "$_bl_r" bss 2>/dev/null | tr -d ' \r\n')
+            [ "$_bl_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_bl_r}" 2>/dev/null || true
+            wl -i "$_bl_r" bss down >/dev/null 2>&1 || true
+            log_msg "boot-lockdown: ERR wl assoclist failed on $_bl_r; forced BSS down"
+            continue
+        fi
+        _bl_stas=$(printf '%s\n' "$_bl_assoc_raw" | awk '
+            NF {
+                if (NF == 2 && tolower($1) == "assoclist") { m = tolower($2) }
+                else if (NF == 1) { m = tolower($1) }
+                else { print "INVALID"; exit }
+                if (m ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+                    print m
+                } else {
+                    print "INVALID"; exit
+                }
+            }')
+        case " $_bl_stas " in
+            *" INVALID "*)
+                _bl_fail=1
+                _bl_prev=$(wl -i "$_bl_r" bss 2>/dev/null | tr -d ' \r\n')
+                [ "$_bl_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_bl_r}" 2>/dev/null || true
+                wl -i "$_bl_r" bss down >/dev/null 2>&1 || true
+                log_msg "boot-lockdown: ERR malformed wl assoclist output on $_bl_r; forced BSS down"
+                continue
+                ;;
+        esac
+        for _bl_sta in $_bl_stas; do
+            [ -n "$_bl_sta" ] || continue
+            if ! grep -qx "$_bl_sta" "$_bl_tfile" 2>/dev/null; then
+                _ev_ok=0
+                if wl -i "$_bl_r" deauthenticate "$_bl_sta" >/dev/null 2>&1 && _bl_assoc2=$(wl -i "$_bl_r" assoclist 2>/dev/null); then
+                    if ! printf '%s\n' "$_bl_assoc2" | awk '{print tolower($NF)}' | grep -qx "$_bl_sta"; then
+                        _ev_ok=1
+                    fi
+                fi
+                if [ "$_ev_ok" -eq 1 ]; then
+                    log_msg "boot-lockdown: evicted non-trusted $_bl_sta from $_bl_r"
+                else
+                    _bl_fail=1
+                    _bl_prev=$(wl -i "$_bl_r" bss 2>/dev/null | tr -d ' \r\n')
+                    [ "$_bl_prev" = "up" ] && : > "$RUNDIR/fail_closed_${_bl_r}" 2>/dev/null || true
+                    wl -i "$_bl_r" bss down >/dev/null 2>&1 || true
+                    log_msg "boot-lockdown: ERR failed to verify eviction of $_bl_sta from $_bl_r; forced BSS down"
+                fi
+            fi
+        done
+    done
+    return "$_bl_fail"
+}
+
+cmd_boot_lockdown_pass_locked() {
+    _bp_tfile="$1"
+    _bp_sha="$2"
+    _bp_once="$3"
+    if [ "$_bp_once" = "0" ] && [ -f "$RUNDIR/boot_synced" ]; then
+        return 2
+    fi
+    boot_lockdown_enforce_pass "$_bp_tfile" "$_bp_sha"
+}
+
+cmd_boot_lockdown_timeout_locked() {
+    _bt_max="$1"
+    if [ ! -f "$RUNDIR/boot_synced" ]; then
+        log_msg "boot-lockdown: ERR handoff to cmd_apply timed out after ${_bt_max}s; holding primary BSSs fail-closed"
+        boot_lockdown_force_down_all || return 1
+    fi
+    return 0
+}
+
+cmd_boot_lockdown() {
+    # Boot-time primary BSS lockdown guard launched at S94 (synchronously pre-locks existing radios
+    # before S95acos_init.sh starts, then monitors continuously until cmd_apply writes boot_synced).
+    _once=0
+    [ "${1:-}" = "--once" ] && _once=1
+
+    mkdir -p "$RUNDIR"
+    chmod 700 "$RUNDIR"
+    _bl_pidf="$RUNDIR/boot_lockdown.pid"
+    if [ "$_once" -eq 0 ] && [ -f "$_bl_pidf" ]; then
+        _old=$(cat "$_bl_pidf" 2>/dev/null)
+        if [ -n "$_old" ] && [ "$_old" != "$$" ] && kill -0 "$_old" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if [ "$_once" -eq 0 ]; then
+        printf '%s\n' "$$" > "$_bl_pidf"
+    fi
+
+    _bl_raw="$RUNDIR/boot_trusted.mac.$$.raw"
+    _bl_tfile="$RUNDIR/boot_trusted.mac.$$"
+    _bl_cleanup() {
+        rm -f "$_bl_raw" "$_bl_tfile"
+        if [ "$_once" -eq 0 ] && [ "$(cat "$_bl_pidf" 2>/dev/null || true)" = "$$" ]; then
+            rm -f "$_bl_pidf"
+        fi
+    }
+    trap '_bl_cleanup' EXIT
+    trap '_bl_cleanup; exit 130' INT
+    trap '_bl_cleanup; exit 143' TERM
+    trap '_bl_cleanup; exit 129' HUP
+
+    _mw=0
+    while [ ! -f "$CONF" ] && [ "$_mw" -lt 10 ]; do
+        sleep 1
+        _mw=$((_mw + 1))
+    done
+    if ! read_globals "$CONF" 2>/dev/null || [ "$ENABLED" != "1" ] || [ "$STEER_POLICY" != "default-guest" ]; then
+        _bl_cleanup
+        trap - EXIT INT TERM HUP
+        return 0
+    fi
+
+    : > "$_bl_raw"
+    while IFS='|' read -r _bk _bmac _brest; do
+        _bk=$(printf '%s' "$_bk" | tr -d '\r')
+        if [ "$_bk" = "TRUSTED_MAC" ] && [ -n "$_bmac" ]; then
+            _bn=$(norm_mac "$(printf '%s' "$_bmac" | tr -d '\r')")
+            is_valid_mac "$_bn" && echo "$_bn" >> "$_bl_raw"
+        fi
+    done < "$CONF"
+    sort_unique_file "$_bl_raw" "$_bl_tfile"
+    rm -f "$_bl_raw"
+    chmod 600 "$_bl_tfile" 2>/dev/null || true
+
+    _bl_want_sha=$(sha256sum "$_bl_tfile" 2>/dev/null | awk '{print $1}')
+    _bl_empty_list=0
+    if [ ! -s "$_bl_tfile" ] || [ -z "$_bl_want_sha" ]; then
+        _bl_empty_list=1
+        _bl_want_sha=""
+        log_msg "boot-lockdown: ERR empty TRUSTED_MAC list under default-guest; holding primary BSSs down fail-closed"
+    fi
+
+    if [ "$_once" -eq 1 ]; then
+        run_locked wait _boot_lockdown_pass "$_bl_tfile" "$_bl_want_sha" 1
+        _bl_rc=$?
+        _bl_cleanup
+        trap - EXIT INT TERM HUP
+        [ "$_bl_empty_list" -eq 1 ] && return 1
+        return "$_bl_rc"
+    fi
+
+    run_locked nowait _boot_lockdown_pass "$_bl_tfile" "$_bl_want_sha" 0 || true
+    _elapsed=0
+    _max_wait="${NORVI_BOOT_LOCKDOWN_MAX_WAIT:-180}"
+    while [ "$_elapsed" -lt "$_max_wait" ]; do
+        [ -f "$RUNDIR/boot_synced" ] && break
+        run_locked nowait _boot_lockdown_pass "$_bl_tfile" "$_bl_want_sha" 0
+        _tp_rc=$?
+        [ "$_tp_rc" -eq 2 ] && break
+        sleep 1
+        _elapsed=$((_elapsed + 1))
+    done
+    if [ ! -f "$RUNDIR/boot_synced" ]; then
+        run_locked wait _boot_lockdown_timeout "$_max_wait" || true
+    fi
+    _bl_cleanup
+    trap - EXIT INT TERM HUP
+    [ "$_bl_empty_list" -eq 1 ] && return 1
+    return 0
+}
+
+case "${1:-status}" in
+    apply|reload) cmd_apply ;;
+    _apply_locked) cmd_apply_locked ;;
+    boot-lockdown) cmd_boot_lockdown "${2:-}" ;;
+    _boot_lockdown_pass) cmd_boot_lockdown_pass_locked "${2:-}" "${3:-}" "${4:-0}" ;;
+    _boot_lockdown_timeout) cmd_boot_lockdown_timeout_locked "${2:-180}" ;;
+    stop) cmd_stop ;;
+    _stop_locked) cmd_stop_locked ;;
+    stop-all) cmd_stop_watch; cmd_stop ;;
+    watch) cmd_watch ;;
+    status) cmd_status ;;
+    validate) cmd_validate "${2:-}" ;;
+    mac) compute_vap_mac "${2:-}" "${3:-}" ;;
+    *)
+        echo "Usage: $0 {apply|reload|stop|stop-all|watch|status|validate [conf]|mac <wl0|wl1|wl2> <1..3>}"
+        exit 1
+        ;;
+esac

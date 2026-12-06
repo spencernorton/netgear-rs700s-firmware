@@ -1,0 +1,20 @@
+Netgear RS700S Custom Firmware
+Copyright 2026 Spencer Norton
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0.
+
+This repository contains only original overlay scripts, C daemons, Python
+build/verification tools, tests, and documentation. No NETGEAR or Broadcom
+firmware binaries, kernels, drivers, or proprietary assets are included or
+distributed.
+
+Optional in-container build dependency:
+- Dropbear SSH (https://matt.ucc.asn.au/dropbear/dropbear.html), downloaded and
+  compiled locally during image assembly by tools/build_firmware.sh under the
+  Dropbear MIT-style licence.
+
+NETGEAR, Nighthawk, RS700S, Broadcom, TP-Link, and Omada are trademarks of
+their respective owners. This project is independent and is not affiliated
+with, endorsed by, or sponsored by any hardware vendor.

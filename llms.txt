@@ -1,0 +1,35 @@
+# Netgear RS700S Custom Firmware
+
+> Open-source, strictly additive custom firmware overlay and containerized build toolkit for the NETGEAR Nighthawk RS700S (Broadcom BCM6813, BE19000 Wi-Fi 7, board ID `U12H494T00_NETGEAR`) in Access Point mode.
+
+There is no OpenWrt, DD-WRT, FreshTomato, or Asuswrt-Merlin support for the NETGEAR Nighthawk RS700S due to closed-source Broadcom BCM6813 Wi-Fi 7 drivers. Netgear RS700S Custom Firmware solves this by keeping NETGEAR's signed FIT `bootfs`, kernel, Broadcom Wi-Fi 7 drivers, and Gen3 `STIF` signature byte-for-byte intact while injecting a strictly additive SquashFS overlay over official stock firmware `V1.0.11.8_2.0.112`. Licensed under Apache-2.0.
+
+## Canonical links
+
+- [Product page and FAQ](https://norvitech.com/netgear-rs700s-firmware/): architecture overview, hardware specs, build/flash summary, and FAQ.
+- [GitHub repository](https://github.com/spencernorton/netgear-rs700s-firmware): overlay scripts, C daemons, Python `.chk` repacker and TLS-pinned flasher, unit tests, and verification manifests.
+- [Latest release](https://github.com/spencernorton/netgear-rs700s-firmware/releases/latest): source archives and SHA-256 checksums (no proprietary NETGEAR binary images are redistributed).
+- [Companion Omada controller shim](https://github.com/spencernorton/nighthawk-omada-shim): integrates RS700S APs running this firmware (or stock firmware) into TP-Link Omada 6.3+ via ECSP (`OMADA_SOUTHBOUND=norvi-ssh`).
+
+## Hardware and compatibility
+
+- **Supported router:** NETGEAR Nighthawk RS700S (BE19000 tri-band Wi-Fi 7, Broadcom BCM6813, board ID `U12H494T00_NETGEAR`).
+- **Required stock baseline:** Official NETGEAR `RS700-V1.0.11.8_2.0.112.chk` (SHA-256 `e9851236d3d51c43c3f14f22723c543319d7a4521fcc454d4303fdebaebe7f17`).
+- **Operating mode:** Access Point (AP) mode behind an external router/gateway and 802.1Q-capable switch (such as TP-Link Omada ER8411 + managed switch, OPNsense, pfSense, or UniFi).
+- **Rollback safety:** Uses NETGEAR's native `upgrade.cgi` dual-slot UBI flashing (`rootfs1` / `rootfs2`) so the previous image remains on flash in the inactive slot (see docs/security-and-rollback.md for recovery scope and non-booting limits).
+
+## Key capabilities
+
+- **Key-only Dropbear SSH on TCP 2222 (`br0`-bound):** Compiled statically for arm64 with password authentication disabled, no port forwarding (`-j -k`), and forced-command role separation (`--role=ops` vs `--role=admin`) via `/usr/sbin/norvi-ap-ctl-ssh`.
+- **802.1Q multi-VLAN bridges and MBSS8 virtual APs:** Up to 3 secondary VLAN-tagged VAPs per band (`wl0.1`–`wl0.3`, `wl1.1`–`wl1.3`), hardware-tagged `eth0.<vid>` uplink sub-interfaces, per-LAN-port VLAN assignment (`LANPORT|`), and per-VAP/per-client `tc` rate limiting.
+- **Single-SSID per-device MAC-steered VLAN isolation:** `STEER_POLICY=default-guest` or `default-trusted` allows one household SSID to steer devices into separate VLANs (Trusted, local-only IoT, cloud IoT, Guest quarantine) with separate passphrases, fail-closed `hostapd` + Broadcom `wl` MAC filters, and `ebtables` + `iptables` L2/L3 isolation (`ip_forward=0`).
+- **IEEE 802.1AB LLDP (`norvi-lldpd`):** Static C daemon transmitting configurable chassis MAC and interface-name Port ID on `eth0` and recording the upstream switch neighbour so Omada's topology view binds each RS700S under the correct physical switch port.
+- **JSON telemetry and control plane (`norvi-ap-ctl`):** Direct CHANIM v4 / CCA airtime, per-band radio state, directional client PHY rates, 64-bit `eth0` counters, atomic `config-validate` / `config-apply` with rollback, and kernel `flock(2)` concurrency serialization (`norvi-flock`).
+
+## Documentation index
+
+- [Architecture](https://github.com/spencernorton/netgear-rs700s-firmware/blob/main/docs/architecture.md)
+- [Configuration reference](https://github.com/spencernorton/netgear-rs700s-firmware/blob/main/docs/configuration.md)
+- [Omada 6.3 integration](https://github.com/spencernorton/netgear-rs700s-firmware/blob/main/docs/omada-integration.md)
+- [Security and rollback](https://github.com/spencernorton/netgear-rs700s-firmware/blob/main/docs/security-and-rollback.md)
+- [Changelog](https://github.com/spencernorton/netgear-rs700s-firmware/blob/main/CHANGELOG.md)

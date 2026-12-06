@@ -1,0 +1,23 @@
+name: Bug report
+description: Report a defect in the RS700S overlay, build script, or flasher
+labels: ["bug", "needs-triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the issue and expected behaviour. Do not include passphrases, private keys, or real hardware MACs.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Release tag and stock baseline
+      placeholder: "v1.0.12 on stock RS700-V1.0.11.8_2.0.112.chk"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Scrubbed diagnostics
+      description: Paste scrubbed output from norvi-ap-ctl health / version or CI logs.

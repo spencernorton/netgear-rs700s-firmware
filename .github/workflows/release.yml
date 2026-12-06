@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag and checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - name: Verify semver tag is contained in main and matches CHANGELOG.md
+        run: |
+          printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          git merge-base --is-ancestor HEAD origin/main
+          version="${RELEASE_TAG#v}"
+          grep -Fq "## $version —" CHANGELOG.md
+      - name: Run identical full CI verification suite
+        run: bash tests/run_ci_checks.sh --all
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Create source tarball, checksums, and GitHub Release
+        run: |
+          version="${RELEASE_TAG#v}"
+          awk -v h="## $version " 'index($0, h) == 1 {on = 1; next} on && /^## / {exit} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          mkdir -p release-assets
+          git archive --format=tar.gz --prefix="netgear-rs700s-firmware-$version/" HEAD > "release-assets/netgear-rs700s-firmware-$version.tar.gz"
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --verify-tag --title "Netgear RS700S Custom Firmware $version" --notes-file notes.md
