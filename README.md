@@ -212,4 +212,3 @@ python3 -m py_compile tools/repack_rs700s.py tools/flash_rs700s.py
   <a href="https://github.com/spencernorton/netgear-rs700s-firmware">Netgear RS700S Firmware</a> ·
   <a href="https://norvitech.com">norvitech.com</a>
 </p>
-
